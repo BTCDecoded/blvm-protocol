@@ -561,24 +561,7 @@ impl PeerConsensus {
 
 /// Compute block header hash (double SHA256)
 fn compute_block_hash(header: &BlockHeader) -> Hash {
-    use sha2::{Digest, Sha256};
-
-    // Serialize block header
-    let mut bytes = Vec::with_capacity(80);
-    bytes.extend_from_slice(&header.version.to_le_bytes());
-    bytes.extend_from_slice(&header.prev_block_hash);
-    bytes.extend_from_slice(&header.merkle_root);
-    bytes.extend_from_slice(&header.timestamp.to_le_bytes());
-    bytes.extend_from_slice(&header.bits.to_le_bytes());
-    bytes.extend_from_slice(&header.nonce.to_le_bytes());
-
-    // Double SHA256
-    let first_hash = Sha256::digest(&bytes);
-    let second_hash = Sha256::digest(first_hash);
-
-    let mut hash = [0u8; 32];
-    hash.copy_from_slice(&second_hash);
-    hash
+    super::wide_header_hash(header)
 }
 
 /// Accept a commitment only when its per-UTXO proofs match. An empty list fails.

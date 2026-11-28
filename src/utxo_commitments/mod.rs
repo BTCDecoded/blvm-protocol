@@ -50,6 +50,29 @@ pub mod peer_consensus;
 #[cfg(feature = "utxo-commitments")]
 pub mod verification;
 
+/// Header hash used by the commitment copies that store version as `i64` and the
+/// other integer fields as `u64`. The preimage is 96 bytes, not the 80-byte wire header.
+#[cfg(feature = "utxo-commitments")]
+pub(crate) fn wide_header_hash(
+    header: &blvm_consensus::types::BlockHeader,
+) -> blvm_consensus::types::Hash {
+    use sha2::{Digest, Sha256};
+
+    let mut bytes = Vec::with_capacity(96);
+    bytes.extend_from_slice(&header.version.to_le_bytes());
+    bytes.extend_from_slice(&header.prev_block_hash);
+    bytes.extend_from_slice(&header.merkle_root);
+    bytes.extend_from_slice(&header.timestamp.to_le_bytes());
+    bytes.extend_from_slice(&header.bits.to_le_bytes());
+    bytes.extend_from_slice(&header.nonce.to_le_bytes());
+
+    let first_hash = Sha256::digest(&bytes);
+    let second_hash = Sha256::digest(first_hash);
+    let mut hash = [0u8; 32];
+    hash.copy_from_slice(&second_hash);
+    hash
+}
+
 // Re-export main types
 #[cfg(feature = "utxo-commitments")]
 pub use config::*;
