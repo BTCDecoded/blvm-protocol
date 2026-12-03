@@ -5,6 +5,7 @@
 //! - Filtered Blocks (GetFilteredBlock, FilteredBlock)
 //! - Ban List Sharing (GetBanList, BanList)
 
+#[cfg(feature = "utxo-commitments")]
 use blvm_consensus::{BlockHeader, Transaction};
 #[cfg(feature = "utxo-commitments")]
 use blvm_primitives::{TransactionInput, TransactionOutput};
@@ -25,6 +26,7 @@ fn create_test_peer_state() -> PeerState {
     PeerState::new()
 }
 
+#[cfg(feature = "utxo-commitments")]
 fn assert_reject_contains(response: NetworkResponse, needle: &str) {
     match response {
         NetworkResponse::Reject(reason) => {

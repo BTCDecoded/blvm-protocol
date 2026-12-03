@@ -4,7 +4,7 @@ use blvm_protocol::commons::{
     BanEntry, BanListMessage, FilterPreferences, FilteredBlockMessage, GetBanListMessage,
     GetFilteredBlockMessage, GetUTXOSetMessage, SpamSummary, UTXOCommitment, UTXOSetMessage,
 };
-use blvm_protocol::{BlockHeader, Hash, Transaction};
+use blvm_protocol::{BlockHeader, Transaction};
 
 #[test]
 fn test_ban_list_merging_large_lists() {

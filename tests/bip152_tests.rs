@@ -10,7 +10,6 @@ use blvm_protocol::network::{
     NetworkResponse, PeerState, PrefilledTransaction, SendCmpctMessage, process_network_message,
 };
 use blvm_protocol::{BitcoinProtocolEngine, ProtocolVersion};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Arc;
 
