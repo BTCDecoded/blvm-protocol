@@ -6,6 +6,8 @@
 //! - Ban List Sharing (GetBanList, BanList)
 
 #[cfg(feature = "utxo-commitments")]
+use blvm_consensus::{BlockHeader, Transaction};
+#[cfg(feature = "utxo-commitments")]
 use blvm_primitives::{TransactionInput, TransactionOutput};
 use blvm_protocol::commons::{BanEntry, BanListMessage, GetBanListMessage};
 #[cfg(feature = "utxo-commitments")]
