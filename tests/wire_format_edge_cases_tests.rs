@@ -1,6 +1,6 @@
 //! Edge case tests for wire format module
 
-use blvm_protocol::network::{NetworkAddress, NetworkMessage, VersionMessage};
+use blvm_protocol::network::NetworkMessage;
 use blvm_protocol::wire::{
     MAX_MESSAGE_PAYLOAD, MESSAGE_HEADER_SIZE, calculate_checksum, deserialize_message,
     serialize_message,
@@ -278,7 +278,7 @@ fn test_command_encoding_edge_cases() {
         "sendcmpct",  // 9 bytes
     ];
 
-    let magic = [0xf9, 0xbe, 0xb4, 0xd9];
+    let _magic = [0xf9, 0xbe, 0xb4, 0xd9];
 
     for cmd in commands {
         // All commands should be <= 12 bytes

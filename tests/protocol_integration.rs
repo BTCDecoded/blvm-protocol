@@ -116,7 +116,7 @@ fn test_full_block_validation_workflow() {
 #[test]
 fn test_multi_block_chain_validation() {
     let engine = BitcoinProtocolEngine::new(ProtocolVersion::Regtest).unwrap();
-    let mut utxos = UtxoSet::default();
+    let utxos = UtxoSet::default();
 
     let block1 = regtest_coinbase_block([0u8; 32], 0);
     let (result1, utxos) = connect_regtest_block(&engine, &block1, &utxos, 0);
