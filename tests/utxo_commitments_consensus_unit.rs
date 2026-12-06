@@ -208,11 +208,14 @@ mod tests {
             GENESIS_BLOCK_HASH_INTERNAL,
         );
 
-        let result = (verify_supply(&valid_commitment).is_ok()
-            && verify_header_chain(&[genesis_header.clone()]).is_ok()
-            && verify_commitment_block_hash(&valid_commitment, &genesis_header).is_ok())
-            as i64;
-        assert_eq!(result, 1, "Valid genesis commitment should return 1");
+        assert!(verify_supply(&valid_commitment).is_ok());
+        assert!(verify_commitment_block_hash(&valid_commitment, &genesis_header).is_ok());
+        // One genesis header does not reach mainnet nMinimumChainWork.
+        let chain = verify_header_chain(blvm_consensus::types::Network::Mainnet, &[genesis_header]);
+        assert!(
+            chain.is_err(),
+            "a single genesis header is below mainnet minimum chain work"
+        );
     }
 
     #[test]
@@ -234,7 +237,7 @@ mod tests {
 
         // Empty headers -> 0
         let commitment = UtxoCommitment::new([0; 32], 5000000000, 1, 0, [0; 32]);
-        assert!(verify_header_chain(&[]).is_err());
+        assert!(verify_header_chain(blvm_consensus::types::Network::Mainnet, &[]).is_err());
 
         // Wrong supply -> 0
         let bad_supply = UtxoCommitment::new([0; 32], 999, 1, 0, [0; 32]);
@@ -428,5 +431,31 @@ mod tests {
         let is_valid2 =
             UtxoMerkleTree::verify_utxo_proof(&commitment, &outpoint2, &utxo2, proof2).unwrap();
         assert!(is_valid2, "Second UTXO proof should verify");
+    }
+
+    #[test]
+    fn regtest_difficulty_chain_is_rejected_on_mainnet() {
+        use blvm_consensus::block::{block_header_hash, genesis_block};
+        use blvm_consensus::pow::meet_regtest_proof_of_work;
+        use blvm_consensus::types::{BlockHeader, Network};
+        use blvm_protocol::utxo_commitments::verification::verify_header_chain;
+
+        let genesis = genesis_block(Network::Mainnet).header.clone();
+        let mut child = BlockHeader {
+            version: 1,
+            prev_block_hash: block_header_hash(&genesis),
+            merkle_root: [0; 32],
+            timestamp: genesis.timestamp.saturating_add(600),
+            bits: 0x207f_ffff,
+            nonce: 0,
+        };
+        meet_regtest_proof_of_work(&mut child);
+
+        let err = verify_header_chain(Network::Mainnet, &[genesis, child]).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("expected") || message.contains("proof-of-work limit"),
+            "regtest difficulty must fail mainnet bits or the pow limit, got {message}"
+        );
     }
 }

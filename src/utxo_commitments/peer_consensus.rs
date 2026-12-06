@@ -13,7 +13,9 @@ use crate::utxo_commitments::network_integration::UtxoCommitmentsNetworkClient;
 #[cfg(feature = "utxo-commitments")]
 use crate::utxo_commitments::verification::{verify_header_chain, verify_supply};
 #[cfg(feature = "utxo-commitments")]
-use blvm_consensus::types::{BlockHeader, Hash, Natural};
+use blvm_consensus::block::block_header_hash;
+#[cfg(feature = "utxo-commitments")]
+use blvm_consensus::types::{BlockHeader, Hash, Natural, Network};
 #[cfg(feature = "utxo-commitments")]
 #[cfg(feature = "spec-lock")]
 use blvm_spec_lock::spec_locked;
@@ -106,12 +108,24 @@ impl Default for ConsensusConfig {
 /// Peer consensus manager
 pub struct PeerConsensus {
     pub config: ConsensusConfig,
+    network: Network,
 }
 
 impl PeerConsensus {
-    /// Create a new peer consensus manager
+    /// Create a new peer consensus manager.
+    ///
+    /// Header checks use mainnet until [`Self::with_network`] selects another network.
     pub fn new(config: ConsensusConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            network: Network::Mainnet,
+        }
+    }
+
+    /// Select the network whose genesis, retarget, and minimum chain work are enforced.
+    pub fn with_network(mut self, network: Network) -> Self {
+        self.network = network;
+        self
     }
 
     /// Discover diverse peers
@@ -413,7 +427,7 @@ impl PeerConsensus {
         header_chain: &[BlockHeader],
     ) -> UtxoCommitmentResult<bool> {
         // 1. Verify header chain (PoW)
-        verify_header_chain(header_chain)?;
+        verify_header_chain(self.network, header_chain)?;
 
         // 2. Verify supply matches expected
         verify_supply(&consensus.commitment)?;
@@ -561,7 +575,7 @@ impl PeerConsensus {
 
 /// Compute block header hash (double SHA256)
 fn compute_block_hash(header: &BlockHeader) -> Hash {
-    super::wide_header_hash(header)
+    block_header_hash(header)
 }
 
 /// Accept a commitment only when its per-UTXO proofs match. An empty list fails.
