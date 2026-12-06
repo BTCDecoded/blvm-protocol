@@ -26,6 +26,87 @@ use std::collections::{HashMap, HashSet};
 #[cfg(feature = "utxo-commitments")]
 use std::net::IpAddr;
 
+/// Offline ASN prefixes. One `address/prefix asn` per line. `#` starts a comment.
+///
+/// IPv4 only. A missing file leaves every lookup empty, so `max_peers_per_asn` does not fire.
+#[derive(Debug, Clone, Default)]
+pub struct AsnTable {
+    v4: Vec<(u32, u32, u32)>,
+}
+
+impl AsnTable {
+    pub fn load(path: &std::path::Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("ASN map {}: {e}", path.display()))?;
+        let mut table = Self { v4: Vec::new() };
+        for (line_no, raw) in text.lines().enumerate() {
+            let line = raw.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            let mut parts = line.split_whitespace();
+            let cidr = parts
+                .next()
+                .ok_or_else(|| format!("ASN map line {}: missing prefix", line_no + 1))?;
+            let asn: u32 = parts
+                .next()
+                .ok_or_else(|| format!("ASN map line {}: missing asn", line_no + 1))?
+                .parse()
+                .map_err(|e| format!("ASN map line {}: {e}", line_no + 1))?;
+            let (start, end) =
+                parse_ipv4_cidr(cidr).map_err(|e| format!("ASN map line {}: {e}", line_no + 1))?;
+            table.v4.push((start, end, asn));
+        }
+        Ok(table)
+    }
+
+    pub fn lookup(&self, ip: IpAddr) -> Option<u32> {
+        let IpAddr::V4(v4) = ip else {
+            return None;
+        };
+        let addr = u32::from(v4);
+        self.v4
+            .iter()
+            .find(|(start, end, _)| addr >= *start && addr <= *end)
+            .map(|(_, _, asn)| *asn)
+    }
+}
+
+fn parse_ipv4_cidr(cidr: &str) -> Result<(u32, u32), String> {
+    let (addr, prefix) = cidr
+        .split_once('/')
+        .ok_or_else(|| format!("expected address/prefix, got {cidr}"))?;
+    let ip: std::net::Ipv4Addr = addr.parse().map_err(|e| format!("bad IPv4 {addr}: {e}"))?;
+    let bits: u32 = prefix
+        .parse()
+        .map_err(|e| format!("bad prefix {prefix}: {e}"))?;
+    if bits > 32 {
+        return Err(format!("prefix {bits} is larger than 32"));
+    }
+    let ip = u32::from(ip);
+    let mask = if bits == 0 {
+        0
+    } else {
+        u32::MAX << (32 - bits)
+    };
+    let start = ip & mask;
+    let end = start | !mask;
+    Ok((start, end))
+}
+
+fn ipv4_slash24(ip: IpAddr) -> u32 {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            u32::from_be_bytes([o[0], o[1], o[2], 0])
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            ((s[0] as u32) << 16) | (s[1] as u32)
+        }
+    }
+}
+
 /// Peer information for diversity tracking
 #[derive(Debug, Clone)]
 pub struct PeerInfo {
@@ -37,6 +118,17 @@ pub struct PeerInfo {
 }
 
 impl PeerInfo {
+    /// Address, ASN from `asn_table`, and the /16 used for diversity.
+    pub fn from_address(address: IpAddr, asn_table: &AsnTable) -> Self {
+        Self {
+            address,
+            asn: asn_table.lookup(address),
+            country: None,
+            implementation: None,
+            subnet: Self::extract_subnet(address),
+        }
+    }
+
     /// Extract /16 subnet from IP address
     pub fn extract_subnet(ip: IpAddr) -> u32 {
         match ip {
@@ -151,23 +243,30 @@ impl PeerConsensus {
         let mut diverse_peers = Vec::new();
         let mut seen_asn: HashMap<u32, usize> = HashMap::new();
         let mut seen_subnets: HashSet<u32> = HashSet::new();
+        let mut seen_slash24: HashSet<u32> = HashSet::new();
         let _seen_countries: HashSet<String> = HashSet::new();
 
         for peer in peers {
-            // Check ASN limit
-            if let Some(asn) = peer.asn {
-                let asn_count = seen_asn.entry(asn).or_insert(0);
-                if *asn_count >= self.config.max_peers_per_asn {
-                    continue; // Skip - too many peers from this ASN
-                }
-                *asn_count += 1;
+            // Check ASN limit. Peers with no ASN do not consume a bucket.
+            if let Some(asn) = peer.asn
+                && seen_asn.get(&asn).copied().unwrap_or(0) >= self.config.max_peers_per_asn
+            {
+                continue;
             }
 
-            // Check subnet (no peers from same /16)
+            // One peer per /16 (stored prefix) and one per /24 derived from the address.
             if seen_subnets.contains(&peer.subnet) {
-                continue; // Skip - duplicate subnet
+                continue;
+            }
+            let slash24 = ipv4_slash24(peer.address);
+            if seen_slash24.contains(&slash24) {
+                continue;
+            }
+            if let Some(asn) = peer.asn {
+                *seen_asn.entry(asn).or_insert(0) += 1;
             }
             seen_subnets.insert(peer.subnet);
+            seen_slash24.insert(slash24);
 
             // Add diverse peer
             diverse_peers.push(peer);

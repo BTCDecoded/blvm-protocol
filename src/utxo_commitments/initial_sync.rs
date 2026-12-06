@@ -10,6 +10,8 @@
 
 use crate::spam_filter::{SpamBreakdown, SpamFilter, SpamFilterConfig, SpamSummary, SpamType};
 #[cfg(feature = "utxo-commitments")]
+use crate::utxo_commitments::config::{SyncMode, UtxoCommitmentsConfig, VerificationLevel};
+#[cfg(feature = "utxo-commitments")]
 use crate::utxo_commitments::data_structures::{
     UtxoCommitment, UtxoCommitmentError, UtxoCommitmentResult,
 };
@@ -17,7 +19,6 @@ use crate::utxo_commitments::data_structures::{
 use crate::utxo_commitments::merkle_tree::UtxoMerkleTree;
 #[cfg(feature = "utxo-commitments")]
 use crate::utxo_commitments::network_integration::UtxoCommitmentsNetworkClient;
-#[cfg(feature = "utxo-commitments")]
 use crate::utxo_commitments::peer_consensus::{ConsensusConfig, PeerConsensus, PeerInfo};
 #[cfg(feature = "utxo-commitments")]
 use blvm_consensus::types::{
@@ -28,7 +29,8 @@ use blvm_consensus::types::{
 pub struct InitialSync {
     peer_consensus: PeerConsensus,
     spam_filter: SpamFilter,
-    // In real implementation: network_client: NetworkClient,
+    sync_mode: SyncMode,
+    verification_level: VerificationLevel,
 }
 
 impl InitialSync {
@@ -37,14 +39,49 @@ impl InitialSync {
         Self {
             peer_consensus: PeerConsensus::new(config),
             spam_filter: SpamFilter::new(),
+            sync_mode: SyncMode::PeerConsensus,
+            verification_level: VerificationLevel::Standard,
         }
     }
 
+    /// Build sync from the deployment config, including mode and verification level.
+    pub fn from_config(
+        config: UtxoCommitmentsConfig,
+        network: blvm_consensus::types::Network,
+    ) -> Self {
+        let consensus = config.to_consensus_config();
+        Self {
+            peer_consensus: PeerConsensus::new(consensus).with_network(network),
+            spam_filter: SpamFilter::with_config(config.to_spam_filter_config()),
+            sync_mode: config.sync_mode,
+            verification_level: config.verification_level,
+        }
+    }
+
+    pub fn sync_mode(&self) -> SyncMode {
+        self.sync_mode
+    }
+
+    pub fn verification_level(&self) -> VerificationLevel {
+        self.verification_level
+    }
+
     /// Create a new initial sync manager with custom spam filter config
+    pub fn with_filter(config: ConsensusConfig, spam_filter: SpamFilter) -> Self {
+        Self {
+            peer_consensus: PeerConsensus::new(config),
+            spam_filter,
+            sync_mode: SyncMode::PeerConsensus,
+            verification_level: VerificationLevel::Standard,
+        }
+    }
+
     pub fn with_spam_filter(config: ConsensusConfig, spam_filter_config: SpamFilterConfig) -> Self {
         Self {
             peer_consensus: PeerConsensus::new(config),
             spam_filter: SpamFilter::with_config(spam_filter_config),
+            sync_mode: SyncMode::PeerConsensus,
+            verification_level: VerificationLevel::Standard,
         }
     }
 
@@ -63,6 +100,11 @@ impl InitialSync {
         header_chain: &[BlockHeader],
         network_client: &C,
     ) -> UtxoCommitmentResult<UtxoCommitment> {
+        if self.sync_mode == SyncMode::Genesis {
+            return Err(UtxoCommitmentError::VerificationFailed(
+                "genesis sync does not accept a peer UTXO commitment".to_string(),
+            ));
+        }
         // Step 1: Discover diverse peers (based on consensus-level PeerInfo)
         let all_infos: Vec<PeerInfo> = peers.iter().map(|(info, _)| info.clone()).collect();
         let diverse_infos = self.peer_consensus.discover_diverse_peers(all_infos);
@@ -473,12 +515,10 @@ pub fn update_commitments_after_block(
 
     // If spam filter is provided, use filtered processing
     if let Some(filter) = spam_filter {
-        let initial_sync = InitialSync {
-            peer_consensus: crate::utxo_commitments::peer_consensus::PeerConsensus::new(
-                crate::utxo_commitments::peer_consensus::ConsensusConfig::default(),
-            ),
-            spam_filter: filter.clone(),
-        };
+        let initial_sync = InitialSync::with_filter(
+            crate::utxo_commitments::peer_consensus::ConsensusConfig::default(),
+            filter.clone(),
+        );
         let (_, root) =
             initial_sync.process_filtered_block(utxo_tree, block_height, &block.transactions)?;
         Ok(root)

@@ -519,4 +519,52 @@ mod tests {
             .collect();
         assert!(engine.find_consensus(split, 10).is_err());
     }
+
+    #[test]
+    fn slash24_and_asn_map_limit_peer_diversity() {
+        use std::io::Write;
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let mut path = std::env::temp_dir();
+        path.push(format!("blvm-asn-map-{}.txt", std::process::id()));
+        {
+            let mut file = std::fs::File::create(&path).unwrap();
+            writeln!(file, "# test map\n10.0.0.0/8 64500\n").unwrap();
+        }
+        let table = AsnTable::load(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let ip = IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3));
+        assert_eq!(table.lookup(ip), Some(64500));
+        let info = PeerInfo::from_address(ip, &table);
+        assert_eq!(info.asn, Some(64500));
+
+        let engine = PeerConsensus::new(ConsensusConfig {
+            max_peers_per_asn: 1,
+            target_peers: 10,
+            shuffle_peers: false,
+            ..ConsensusConfig::default()
+        });
+        let peers = vec![
+            PeerInfo {
+                address: IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)),
+                asn: Some(1),
+                country: None,
+                implementation: None,
+                subnet: 1,
+            },
+            PeerInfo {
+                address: IpAddr::V4(Ipv4Addr::new(1, 2, 3, 9)),
+                asn: Some(2),
+                country: None,
+                implementation: None,
+                subnet: 2,
+            },
+        ];
+        let diverse = engine.discover_diverse_peers(peers);
+        assert_eq!(
+            diverse.len(),
+            1,
+            "same /24 is one peer even when /16 fields differ"
+        );
+    }
 }

@@ -71,6 +71,9 @@ pub struct UtxoCommitmentsConfig {
     pub spam_filter: crate::spam_filter::SpamFilterConfigSerializable,
     /// Storage preferences
     pub storage: StorageConfig,
+    /// Optional offline ASN prefix file (`address/prefix asn` per line).
+    #[serde(default)]
+    pub asn_map_path: Option<std::path::PathBuf>,
 }
 
 /// Serializable version of ConsensusConfig
@@ -144,6 +147,7 @@ impl Default for UtxoCommitmentsConfig {
             },
             spam_filter: crate::spam_filter::SpamFilterConfigSerializable::default(),
             storage: StorageConfig::default(),
+            asn_map_path: None,
         }
     }
 }
