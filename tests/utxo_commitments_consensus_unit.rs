@@ -474,4 +474,49 @@ mod tests {
         // removing this ignore.
         let _height = 840_000u64;
     }
+
+    #[test]
+    fn find_consensus_uses_queried_peers_and_block_hash() {
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let engine = PeerConsensus::new(ConsensusConfig {
+            min_peers: 1,
+            consensus_threshold: 0.8,
+            shuffle_peers: false,
+            ..ConsensusConfig::default()
+        });
+        let agreed = UtxoCommitment::new([9; 32], 100, 1, 10, [1; 32]);
+        let other_hash = UtxoCommitment::new([9; 32], 100, 1, 10, [2; 32]);
+
+        let peer = |i: u8| PeerInfo {
+            address: IpAddr::V4(Ipv4Addr::new(10, 0, 0, i)),
+            asn: Some(u32::from(i)),
+            country: None,
+            implementation: None,
+            subnet: u32::from(i),
+        };
+        let reply = |i: u8, commitment: &UtxoCommitment| PeerCommitment {
+            peer_info: peer(i),
+            commitment: commitment.clone(),
+        };
+
+        for queried in 1..12 {
+            let required = ((queried as f64) * 0.8).ceil() as usize;
+            for responders in 0..=queried {
+                let replies: Vec<_> = (1..=responders).map(|i| reply(i as u8, &agreed)).collect();
+                let result = engine.find_consensus(replies, queried);
+                assert_eq!(
+                    result.is_ok(),
+                    responders >= required,
+                    "queried {queried} responders {responders} required {required}"
+                );
+            }
+        }
+
+        let split: Vec<_> = (1..=5)
+            .map(|i| reply(i, &agreed))
+            .chain((6..=10).map(|i| reply(i, &other_hash)))
+            .collect();
+        assert!(engine.find_consensus(split, 10).is_err());
+    }
 }

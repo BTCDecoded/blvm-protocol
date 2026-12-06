@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 /// Contains the Merkle root hash of the UTXO set and metadata for verification.
 ///
 /// Size: 88 bytes on the wire (32 + 8 + 8 + 8 + 32).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct UtxoCommitment {
     /// Merkle root of the UTXO set
     pub merkle_root: Hash,

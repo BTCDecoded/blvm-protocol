@@ -122,7 +122,9 @@ impl InitialSync {
             .await;
 
         // Step 4: Find consensus
-        let consensus = self.peer_consensus.find_consensus(peer_commitments)?;
+        let consensus = self
+            .peer_consensus
+            .find_consensus(peer_commitments, diverse_with_ids.len())?;
 
         // Step 5: Verify consensus commitment against block headers
         self.peer_consensus

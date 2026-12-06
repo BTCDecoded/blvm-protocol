@@ -90,6 +90,8 @@ pub struct ConsensusConfig {
     /// Shuffle peers before diversity selection (eclipse resistance). Default: true.
     /// Set to false for deterministic tests or formal verification.
     pub shuffle_peers: bool,
+    /// How long to wait for one peer's UTXO commitment reply.
+    pub request_timeout: std::time::Duration,
 }
 
 impl Default for ConsensusConfig {
@@ -101,6 +103,7 @@ impl Default for ConsensusConfig {
             max_peers_per_asn: 2,
             safety_margin: 2016, // ~2 weeks of blocks
             shuffle_peers: true,
+            request_timeout: std::time::Duration::from_secs(10),
         }
     }
 }
@@ -260,25 +263,32 @@ impl PeerConsensus {
         checkpoint_height: Natural,
         checkpoint_hash: Hash,
     ) -> Vec<PeerCommitment> {
-        let mut results = Vec::new();
-
+        let timeout = self.config.request_timeout;
+        let mut queries = Vec::with_capacity(peers.len());
         for (peer_info, peer_id) in peers {
-            match network_client
-                .request_utxo_set(peer_id, checkpoint_height, checkpoint_hash)
+            let info = peer_info.clone();
+            let id = peer_id.clone();
+            queries.push(async move {
+                match tokio::time::timeout(
+                    timeout,
+                    network_client.request_utxo_set(&id, checkpoint_height, checkpoint_hash),
+                )
                 .await
-            {
-                Ok(commitment) => results.push(PeerCommitment {
-                    peer_info: peer_info.clone(),
-                    commitment,
-                }),
-                Err(_) => {
-                    // Per-peer failure; consensus threshold handles partial failures.
-                    continue;
+                {
+                    Ok(Ok(commitment)) => Some(PeerCommitment {
+                        peer_info: info,
+                        commitment,
+                    }),
+                    _ => None,
                 }
-            }
+            });
         }
 
-        results
+        futures::future::join_all(queries)
+            .await
+            .into_iter()
+            .flatten()
+            .collect()
     }
 
     /// Find consensus among peer responses
@@ -289,26 +299,28 @@ impl PeerConsensus {
     pub fn find_consensus(
         &self,
         peer_commitments: Vec<PeerCommitment>,
+        queried_peers: usize,
     ) -> UtxoCommitmentResult<ConsensusResult> {
-        let total_peers = peer_commitments.len();
+        // Silence stays in the denominator. Responders alone must not lower the bar.
+        let total_peers = queried_peers;
         if total_peers < self.config.min_peers {
             return Err(UtxoCommitmentError::VerificationFailed(format!(
-                "Insufficient peers: got {}, need at least {}",
+                "Insufficient peers: queried {}, need at least {}",
                 total_peers, self.config.min_peers
             )));
         }
+        if peer_commitments.len() > queried_peers {
+            return Err(UtxoCommitmentError::VerificationFailed(format!(
+                "received {} commitments after querying {queried_peers}",
+                peer_commitments.len()
+            )));
+        }
 
-        // Group commitments by their values (merkle root + supply + count + height)
-        let mut commitment_groups: HashMap<(Hash, u64, u64, Natural), Vec<PeerCommitment>> =
-            HashMap::new();
+        // Group by the whole commitment, including block_hash.
+        let mut commitment_groups: HashMap<UtxoCommitment, Vec<PeerCommitment>> = HashMap::new();
 
         for peer_commitment in peer_commitments {
-            let key = (
-                peer_commitment.commitment.merkle_root,
-                peer_commitment.commitment.total_supply,
-                peer_commitment.commitment.utxo_count,
-                peer_commitment.commitment.block_height,
-            );
+            let key = peer_commitment.commitment.clone();
             commitment_groups
                 .entry(key)
                 .or_default()
@@ -316,8 +328,7 @@ impl PeerConsensus {
         }
 
         // Find group with highest agreement
-        type CommitmentKey = (Hash, u64, u64, Natural);
-        let mut best_group: Option<(&CommitmentKey, Vec<PeerCommitment>)> = None;
+        let mut best_group: Option<(&UtxoCommitment, Vec<PeerCommitment>)> = None;
         let mut best_agreement_count = 0;
 
         for (key, group) in commitment_groups.iter() {
@@ -376,8 +387,12 @@ impl PeerConsensus {
             )));
         }
 
-        // Return consensus result
         let commitment = group[0].commitment.clone();
+        if group.iter().any(|peer| peer.commitment != commitment) {
+            return Err(UtxoCommitmentError::VerificationFailed(
+                "consensus group members are not identical".to_string(),
+            ));
+        }
         let agreement_count = group.len();
         let agreement_ratio = agreement_count as f64 / total_peers as f64;
 
