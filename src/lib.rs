@@ -206,10 +206,12 @@ pub use commons::{
     // UTXO proof types
     GetUTXOProofMessage,
     GetUTXOSetMessage,
+    GetUtxoTipCheckMessage,
     // UTXO commitment protocol types
     UTXOCommitment,
     UTXOProofMessage,
     UTXOSetMessage,
+    UtxoTipCheckMessage,
 };
 pub use config::{
     ProtocolConfig, ProtocolFeaturesConfig, ProtocolValidationConfig, ServiceFlagsConfig,

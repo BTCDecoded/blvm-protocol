@@ -348,6 +348,18 @@ pub fn display_hash_bytes(hex_display: &str) -> [u8; 32] {
 ///
 /// A pin mismatch fails closed. An unpinned height is accepted only for
 /// [`AnchorPolicy::PeerAttestationOnly`].
+/// Same height, block hash, root, count, and supply.
+///
+/// A false result is a disagreement with one reachable peer. It is an alert,
+/// not a proof of which side is right.
+pub fn tip_cross_check_matches(local: &UtxoCommitment, remote: &UtxoCommitment) -> bool {
+    local.block_height == remote.block_height
+        && local.block_hash == remote.block_hash
+        && local.merkle_root == remote.merkle_root
+        && local.utxo_count == remote.utxo_count
+        && local.total_supply == remote.total_supply
+}
+
 pub fn accept_snapshot_hash(
     policy: AnchorPolicy,
     height: u64,

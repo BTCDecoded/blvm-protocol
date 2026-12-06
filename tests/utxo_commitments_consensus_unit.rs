@@ -620,4 +620,14 @@ mod tests {
             hash_serialized_3(&[coin_a])
         );
     }
+
+    #[test]
+    fn tip_cross_check_requires_the_same_commitment() {
+        use blvm_protocol::utxo_commitments::verification::tip_cross_check_matches;
+        let local = UtxoCommitment::new([1; 32], 10, 1, 5, [2; 32]);
+        let same = local.clone();
+        let other = UtxoCommitment::new([3; 32], 10, 1, 5, [2; 32]);
+        assert!(tip_cross_check_matches(&local, &same));
+        assert!(!tip_cross_check_matches(&local, &other));
+    }
 }

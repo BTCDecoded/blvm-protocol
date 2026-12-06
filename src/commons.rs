@@ -40,6 +40,21 @@ pub struct UTXOSetMessage {
     pub chunk_id: Option<u32>,
 }
 
+/// Ask a peer for its UTXO commitment at one (height, block hash).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetUtxoTipCheckMessage {
+    pub height: u64,
+    pub block_hash: Hash,
+}
+
+/// Peer's commitment at the requested height and block hash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UtxoTipCheckMessage {
+    pub height: u64,
+    pub block_hash: Hash,
+    pub commitment: UTXOCommitment,
+}
+
 /// FilterPreferences - Configure spam filtering
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FilterPreferences {
