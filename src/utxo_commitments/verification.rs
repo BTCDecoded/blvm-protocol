@@ -242,6 +242,138 @@ pub fn verify_forward_consistency(
     Ok(true)
 }
 
+/// How a snapshot may be accepted.
+///
+/// `PeerAttestationOnly` is verification level Minimal. It is peer agreement
+/// after the header checks. It is not a proof that the set is the network's set.
+/// Every other level requires a release-pinned `hash_serialized_3` at that height.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnchorPolicy {
+    PeerAttestationOnly,
+    RequirePin,
+}
+
+/// Mainnet assumeutxo rows copied from `bitcoin-core/src/kernel/chainparams.cpp`.
+///
+/// Hex is Core's `uint256` display order.
+pub struct AssumeUtxoPin {
+    pub height: u64,
+    pub block_hash_display: &'static str,
+    pub hash_serialized_display: &'static str,
+}
+
+pub const MAINNET_ASSUMEUTXO: &[AssumeUtxoPin] = &[
+    AssumeUtxoPin {
+        height: 840_000,
+        block_hash_display: "0000000000000000000320283a032748cef8227873ff4872689bf23f1cda83a5",
+        hash_serialized_display: "a2a5521b1b5ab65f67818e5e8eccabb7171a517f9e2382208f77687310768f96",
+    },
+    AssumeUtxoPin {
+        height: 880_000,
+        block_hash_display: "000000000000000000010b17283c3c400507969a9c2afd1dcf2082ec5cca2880",
+        hash_serialized_display: "dbd190983eaf433ef7c15f78a278ae42c00ef52e0fd2a54953782175fbadcea9",
+    },
+    AssumeUtxoPin {
+        height: 910_000,
+        block_hash_display: "0000000000000000000108970acb9522ffd516eae17acddcb1bd16469194a821",
+        hash_serialized_display: "4daf8a17b4902498c5787966a2b51c613acdab5df5db73f196fa59a4da2f1568",
+    },
+    AssumeUtxoPin {
+        height: 935_000,
+        block_hash_display: "0000000000000000000147034958af1652b2b91bba607beacc5e72a56f0fb5ee",
+        hash_serialized_display: "e4b90ef9eae834f56c4b64d2d50143cee10ad87994c614d7d04125e2a6025050",
+    },
+];
+
+pub fn mainnet_assumeutxo_pin(height: u64) -> Option<&'static AssumeUtxoPin> {
+    MAINNET_ASSUMEUTXO.iter().find(|pin| pin.height == height)
+}
+
+/// Core `hash_serialized_3`: SHA256d of `TxOutSer` coins in (txid, vout) order.
+///
+/// The returned bytes are Core display order (reversed digest), matching
+/// `chainparams.cpp` literals. This does not hash MuHash.
+pub fn hash_serialized_3(coins: &[([u8; 32], u32, u32, bool, i64, &[u8])]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+
+    let mut order: Vec<usize> = (0..coins.len()).collect();
+    order.sort_by(|&a, &b| {
+        coins[a]
+            .0
+            .cmp(&coins[b].0)
+            .then(coins[a].1.cmp(&coins[b].1))
+    });
+    let mut body = Vec::new();
+    for index in order {
+        let (txid, vout, height, coinbase, amount, script) = coins[index];
+        body.extend_from_slice(&txid);
+        body.extend_from_slice(&vout.to_le_bytes());
+        let height_coinbase = (height << 1) | u32::from(coinbase);
+        body.extend_from_slice(&height_coinbase.to_le_bytes());
+        body.extend_from_slice(&amount.to_le_bytes());
+        write_compact_size(script.len(), &mut body);
+        body.extend_from_slice(script);
+    }
+    let first = Sha256::digest(&body);
+    let second = Sha256::digest(first);
+    let mut display = [0u8; 32];
+    display.copy_from_slice(&second);
+    display.reverse();
+    display
+}
+
+fn write_compact_size(len: usize, out: &mut Vec<u8>) {
+    if len < 0xfd {
+        out.push(len as u8);
+    } else if len <= 0xffff {
+        out.push(0xfd);
+        out.extend_from_slice(&(len as u16).to_le_bytes());
+    } else if len <= 0xffff_ffff {
+        out.push(0xfe);
+        out.extend_from_slice(&(len as u32).to_le_bytes());
+    } else {
+        out.push(0xff);
+        out.extend_from_slice(&(len as u64).to_le_bytes());
+    }
+}
+
+pub fn display_hash_bytes(hex_display: &str) -> [u8; 32] {
+    let bytes = hex::decode(hex_display).expect("assumeutxo pin hex");
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&bytes);
+    out
+}
+
+/// Accept a snapshot hash.
+///
+/// A pin mismatch fails closed. An unpinned height is accepted only for
+/// [`AnchorPolicy::PeerAttestationOnly`].
+pub fn accept_snapshot_hash(
+    policy: AnchorPolicy,
+    height: u64,
+    hash_serialized_display: &[u8; 32],
+    peers_agreed: bool,
+) -> UtxoCommitmentResult<&'static str> {
+    if let Some(pin) = mainnet_assumeutxo_pin(height) {
+        let expected = display_hash_bytes(pin.hash_serialized_display);
+        if hash_serialized_display != &expected {
+            return Err(UtxoCommitmentError::VerificationFailed(format!(
+                "hash_serialized_3 at height {height} does not match the release pin"
+            )));
+        }
+        return Ok("pinned assumeutxo hash");
+    }
+    match policy {
+        AnchorPolicy::PeerAttestationOnly if peers_agreed => Ok("peer attestation only"),
+        AnchorPolicy::PeerAttestationOnly => Err(UtxoCommitmentError::VerificationFailed(
+            "peers did not agree, and this height has no release pin".to_string(),
+        )),
+        AnchorPolicy::RequirePin => Err(UtxoCommitmentError::VerificationFailed(format!(
+            "height {height} has no release pin; peer attestation is not accepted at this verification level"
+        ))),
+    }
+}
+
 // ============================================================================
 // FORMAL VERIFICATION
 // ============================================================================

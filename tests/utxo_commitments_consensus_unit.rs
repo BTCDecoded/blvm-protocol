@@ -589,4 +589,35 @@ mod tests {
         downloaded.ingest_chunks([vec![(outpoint, utxo)]]).unwrap();
         assert!(downloaded.require_recomputed_commitment(&claimed).is_err());
     }
+
+    #[test]
+    fn unpinned_peer_agreement_is_only_accepted_for_minimal() {
+        use blvm_protocol::utxo_commitments::verification::{
+            AnchorPolicy, accept_snapshot_hash, display_hash_bytes, hash_serialized_3,
+            mainnet_assumeutxo_pin,
+        };
+
+        let fake = [0x11; 32];
+        assert!(accept_snapshot_hash(AnchorPolicy::PeerAttestationOnly, 100, &fake, true).is_ok());
+        assert!(accept_snapshot_hash(AnchorPolicy::RequirePin, 100, &fake, true).is_err());
+
+        let pin = mainnet_assumeutxo_pin(840_000).unwrap();
+        let good = display_hash_bytes(pin.hash_serialized_display);
+        assert!(accept_snapshot_hash(AnchorPolicy::RequirePin, 840_000, &good, true).is_ok());
+        assert!(accept_snapshot_hash(AnchorPolicy::RequirePin, 840_000, &fake, true).is_err());
+        assert!(
+            accept_snapshot_hash(AnchorPolicy::PeerAttestationOnly, 840_000, &fake, true).is_err()
+        );
+
+        let coin_a = ([1u8; 32], 0u32, 1u32, false, 5i64, &b"\x51"[..]);
+        let coin_b = ([2u8; 32], 0u32, 1u32, false, 7i64, &b"\x52"[..]);
+        assert_eq!(
+            hash_serialized_3(&[coin_a, coin_b]),
+            hash_serialized_3(&[coin_b, coin_a])
+        );
+        assert_ne!(
+            hash_serialized_3(&[coin_a, coin_b]),
+            hash_serialized_3(&[coin_a])
+        );
+    }
 }
