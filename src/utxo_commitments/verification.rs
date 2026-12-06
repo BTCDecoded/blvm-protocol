@@ -344,10 +344,6 @@ pub fn display_hash_bytes(hex_display: &str) -> [u8; 32] {
     out
 }
 
-/// Accept a snapshot hash.
-///
-/// A pin mismatch fails closed. An unpinned height is accepted only for
-/// [`AnchorPolicy::PeerAttestationOnly`].
 /// Same height, block hash, root, count, and supply.
 ///
 /// A false result is a disagreement with one reachable peer. It is an alert,
@@ -360,6 +356,10 @@ pub fn tip_cross_check_matches(local: &UtxoCommitment, remote: &UtxoCommitment) 
         && local.total_supply == remote.total_supply
 }
 
+/// Accept a snapshot hash.
+///
+/// A pin mismatch fails closed. An unpinned height is accepted only for
+/// [`AnchorPolicy::PeerAttestationOnly`].
 pub fn accept_snapshot_hash(
     policy: AnchorPolicy,
     height: u64,
