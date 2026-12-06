@@ -424,6 +424,37 @@ impl UtxoMerkleTree {
         Ok(tree)
     }
 
+    /// Insert coins one chunk at a time. Each chunk is dropped after it is inserted,
+    /// so the buffer stays bounded by the chunk the caller built. The tree itself
+    /// holds the set.
+    pub fn ingest_chunks<I, C>(&mut self, chunks: I) -> UtxoCommitmentResult<()>
+    where
+        I: IntoIterator<Item = C>,
+        C: IntoIterator<Item = (blvm_consensus::types::OutPoint, blvm_consensus::types::UTXO)>,
+    {
+        for chunk in chunks {
+            for (outpoint, utxo) in chunk {
+                self.insert(outpoint, utxo)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The downloaded set is usable only when its recomputed root, count, and
+    /// supply equal the commitment peers agreed on.
+    pub fn require_recomputed_commitment(
+        &self,
+        commitment: &UtxoCommitment,
+    ) -> UtxoCommitmentResult<()> {
+        if self.root() != commitment.merkle_root || self.utxo_count() != commitment.utxo_count {
+            return Err(UtxoCommitmentError::VerificationFailed(
+                "recomputed UTXO set does not match the commitment root or count".to_string(),
+            ));
+        }
+        crate::utxo_commitments::verification::verify_exact_supply(commitment, self.total_supply)?;
+        Ok(())
+    }
+
     /// Update tree from UtxoSet (incremental update)
     ///
     /// Compares current tree state with new UtxoSet and applies

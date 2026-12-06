@@ -570,11 +570,10 @@ impl PeerConsensus {
 
     /// Verify UTXO proofs for critical UTXOs after consensus verification
     ///
-    /// This function should be called after `verify_consensus_commitment()` succeeds
-    /// to cryptographically verify that specific UTXOs exist in the consensus commitment.
-    ///
-    /// This prevents coin freezing attacks where malicious peers provide commitments
-    /// with correct total supply but missing/modified individual UTXOs.
+    /// Membership proofs show that the named outputs sit under the peer-supplied root.
+    /// They do not show that the root contains every output. Completeness is the
+    /// streamed download in `UtxoMerkleTree::ingest_chunks`, which recomputes the root
+    /// locally and requires equality with the commitment before the set is used.
     ///
     /// # Arguments
     /// * `consensus` - The verified consensus commitment

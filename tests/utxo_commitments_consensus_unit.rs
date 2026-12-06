@@ -567,4 +567,26 @@ mod tests {
             "same /24 is one peer even when /16 fields differ"
         );
     }
+
+    #[test]
+    fn colluding_peers_fake_root_fails_recompute() {
+        let mut honest = UtxoMerkleTree::new().unwrap();
+        let outpoint = OutPoint {
+            hash: [4; 32],
+            index: 0,
+        };
+        let utxo = UTXO {
+            value: 50_000,
+            script_pubkey: vec![0x51].into(),
+            height: 1,
+            is_coinbase: false,
+        };
+        honest.insert(outpoint, utxo.clone()).unwrap();
+        let mut claimed = honest.generate_commitment([7; 32], 1);
+        claimed.merkle_root = [0xab; 32];
+
+        let mut downloaded = UtxoMerkleTree::new().unwrap();
+        downloaded.ingest_chunks([vec![(outpoint, utxo)]]).unwrap();
+        assert!(downloaded.require_recomputed_commitment(&claimed).is_err());
+    }
 }
