@@ -134,7 +134,7 @@ impl From<ConsensusConfig> for ConsensusConfigSerializable {
 impl Default for UtxoCommitmentsConfig {
     fn default() -> Self {
         Self {
-            sync_mode: SyncMode::PeerConsensus,
+            sync_mode: SyncMode::Hybrid,
             verification_level: VerificationLevel::Standard,
             consensus: ConsensusConfigSerializable {
                 min_peers: 5,
