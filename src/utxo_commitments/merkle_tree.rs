@@ -403,27 +403,13 @@ impl UtxoMerkleTree {
         ))
     }
 
-    /// Verify a UTXO commitment matches expected supply
-    ///
-    /// Compares the total supply in the commitment against the expected
-    /// Bitcoin supply at the given block height.
+    /// The commitment total must equal this tree's summed values, and that
+    /// total must not exceed the subsidy schedule.
     pub fn verify_commitment_supply(
         &self,
         commitment: &UtxoCommitment,
     ) -> UtxoCommitmentResult<bool> {
-        use blvm_consensus::economic::total_supply;
-
-        let expected_supply = total_supply(commitment.block_height) as u64;
-        let matches = commitment.total_supply == expected_supply;
-
-        if !matches {
-            return Err(UtxoCommitmentError::VerificationFailed(format!(
-                "Supply mismatch: commitment has {}, expected {}",
-                commitment.total_supply, expected_supply
-            )));
-        }
-
-        Ok(true)
+        crate::utxo_commitments::verification::verify_exact_supply(commitment, self.total_supply)
     }
 
     /// Rebuild tree from UtxoSet

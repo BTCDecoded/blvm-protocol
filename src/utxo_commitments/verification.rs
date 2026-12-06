@@ -20,21 +20,34 @@ use blvm_consensus::pow::{
 #[cfg(feature = "utxo-commitments")]
 use blvm_consensus::types::{BlockHeader, Natural, Network};
 #[cfg(feature = "utxo-commitments")]
-/// Verify that a UTXO commitment's supply matches expected Bitcoin supply
+/// Subsidy-schedule ceiling for a commitment.
 ///
-/// Checks that the total supply in the commitment equals the sum of all
-/// block subsidies up to the commitment's block height.
+/// An honest UTXO set is at or below the sum of block subsidies. Coins can be
+/// unspendable or provably lost, so equality with the schedule is not required.
+/// Equality is checked only by [`verify_exact_supply`] against a total this node computed.
 pub fn verify_supply(commitment: &UtxoCommitment) -> UtxoCommitmentResult<bool> {
-    let expected_supply = total_supply(commitment.block_height) as u64;
-
-    if commitment.total_supply != expected_supply {
+    let schedule = total_supply(commitment.block_height) as u64;
+    if commitment.total_supply > schedule {
         return Err(UtxoCommitmentError::VerificationFailed(format!(
-            "Supply mismatch at height {}: commitment has {} satoshis, expected {} satoshis",
-            commitment.block_height, commitment.total_supply, expected_supply
+            "Supply {} satoshis at height {} exceeds the subsidy schedule of {schedule}",
+            commitment.total_supply, commitment.block_height
         )));
     }
-
     Ok(true)
+}
+
+/// Require `commitment.total_supply` to equal `local_total`, then the schedule ceiling.
+pub fn verify_exact_supply(
+    commitment: &UtxoCommitment,
+    local_total: u64,
+) -> UtxoCommitmentResult<bool> {
+    if commitment.total_supply != local_total {
+        return Err(UtxoCommitmentError::VerificationFailed(format!(
+            "Supply {} does not match the locally computed total {local_total}",
+            commitment.total_supply
+        )));
+    }
+    verify_supply(commitment)
 }
 
 /// Verify a header chain against the network's proof-of-work rules.
@@ -217,13 +230,12 @@ pub fn verify_forward_consistency(
         )));
     }
 
-    // Note: We can't verify UTXO count changes without knowing transactions,
-    // but we can verify supply changes match expected block subsidies
-    let expected_new_supply = total_supply(new_commitment.block_height) as u64;
-    if new_commitment.total_supply != expected_new_supply {
+    // The schedule is a ceiling. Exact equality is a local total, not this check.
+    let schedule = total_supply(new_commitment.block_height) as u64;
+    if new_commitment.total_supply > schedule {
         return Err(UtxoCommitmentError::VerificationFailed(format!(
-            "New supply mismatch: commitment has {}, expected {}",
-            new_commitment.total_supply, expected_new_supply
+            "New supply {} exceeds the subsidy schedule of {schedule}",
+            new_commitment.total_supply
         )));
     }
 
@@ -236,8 +248,11 @@ pub fn verify_forward_consistency(
 //
 // Mathematical Specification for UTXO Commitment Verification:
 // ∀ commitment ∈ UtxoCommitment, height ∈ ℕ:
-// - verify_supply(commitment) = true ⟺ commitment.total_supply = total_supply(height)
-// - verify_forward_consistency(c1, c2) = true ⟺ c2.height = c1.height + Δ ∧ c2.supply ≥ c1.supply
+// - verify_supply(commitment) = true ⟺ commitment.total_supply ≤ total_supply(height)
+// - verify_exact_supply(commitment, local) = true ⟺ commitment.total_supply = local
+//     and verify_supply(commitment)
+// - verify_forward_consistency(c1, c2) = true ⟺ c2.height = c1.height + Δ
+//     ∧ c1.supply ≤ c2.supply ≤ total_supply(c2.height)
 //
 // Invariants:
 // - Supply verification prevents inflation

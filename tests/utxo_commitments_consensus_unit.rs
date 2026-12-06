@@ -239,14 +239,19 @@ mod tests {
         let commitment = UtxoCommitment::new([0; 32], 5000000000, 1, 0, [0; 32]);
         assert!(verify_header_chain(blvm_consensus::types::Network::Mainnet, &[]).is_err());
 
-        // Wrong supply -> 0
-        let bad_supply = UtxoCommitment::new([0; 32], 999, 1, 0, [0; 32]);
+        // Above the subsidy schedule fails. A smaller total is allowed by the ceiling.
+        let schedule = total_supply(0) as u64;
+        let bad_supply = UtxoCommitment::new([0; 32], schedule.saturating_add(1), 1, 0, [0; 32]);
         assert!(verify_supply(&bad_supply).is_err());
+        let below = UtxoCommitment::new([0; 32], 999, 1, 0, [0; 32]);
+        assert!(verify_supply(&below).is_ok());
+        assert!(verify_exact_supply(&below, 999).is_ok());
+        assert!(verify_exact_supply(&below, 1000).is_err());
 
         // Height out of bounds: commitment says height 5 but we only have 1 header (height 0)
         let supply_at_5 = total_supply(5) as u64;
         let height_oob = UtxoCommitment::new([0; 32], supply_at_5, 1, 5, [0; 32]);
-        assert!(verify_supply(&height_oob).is_ok()); // supply matches economic total at h=5
+        assert!(verify_supply(&height_oob).is_ok()); // equal to the schedule, so within the ceiling
         assert!(verify_commitment_block_hash(&height_oob, &header).is_err()); // block_hash [0;32] != hash(header)
     }
 
@@ -457,5 +462,16 @@ mod tests {
             message.contains("expected") || message.contains("proof-of-work limit"),
             "regtest difficulty must fail mainnet bits or the pow limit, got {message}"
         );
+    }
+
+    #[test]
+    #[ignore = "no Core node answered gettxoutsetinfo; do not invent total_amount at an assumeutxo height"]
+    fn mainnet_assumeutxo_supply_is_at_or_below_the_subsidy_schedule() {
+        // Core chainparams assumeutxo row: height 840000,
+        // blockhash 0000000000000000000320283a032748cef8227873ff4872689bf23f1cda83a5.
+        // total_amount is not in chainparams. Read it from a Core node at that
+        // height (`gettxoutsetinfo`) and compare with verify_supply before
+        // removing this ignore.
+        let _height = 840_000u64;
     }
 }

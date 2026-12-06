@@ -251,15 +251,11 @@ impl InitialSync {
             let computed_block_hash = compute_block_hash(&full_block.block.header);
             let computed_commitment = utxo_tree.generate_commitment(computed_block_hash, height);
 
-            // Verify commitment supply matches expected
-            use blvm_consensus::economic::total_supply;
-            let expected_supply = total_supply(height) as u64;
-            if computed_commitment.total_supply != expected_supply {
-                return Err(UtxoCommitmentError::VerificationFailed(format!(
-                    "Supply mismatch at height {}: computed {}, expected {}",
-                    height, computed_commitment.total_supply, expected_supply
-                )));
-            }
+            // The tree total is the local sum. The subsidy schedule is only a ceiling.
+            crate::utxo_commitments::verification::verify_exact_supply(
+                &computed_commitment,
+                utxo_tree.total_supply(),
+            )?;
 
             // Note: Commitment root, height, and block hash are verified implicitly
             // by the fact that we computed them from the validated UTXO set
