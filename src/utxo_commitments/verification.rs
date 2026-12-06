@@ -289,13 +289,14 @@ pub fn mainnet_assumeutxo_pin(height: u64) -> Option<&'static AssumeUtxoPin> {
     MAINNET_ASSUMEUTXO.iter().find(|pin| pin.height == height)
 }
 
-/// Core `hash_serialized_3`: SHA256d of `TxOutSer` coins in (txid, vout) order.
+/// Core `hash_serialized_3`: SHA256d of `TxOutSer` coins.
 ///
-/// The returned bytes are Core display order (reversed digest), matching
+/// Core's coins cursor groups one txid, then writes that txid's outputs in
+/// numeric vout order (`std::map`). Txids are visited in lexicographic order
+/// of the serialized uint256, which is the byte string passed here. The
+/// returned bytes are Core display order (reversed digest), matching
 /// `chainparams.cpp` literals. This does not hash MuHash.
 pub fn hash_serialized_3(coins: &[([u8; 32], u32, u32, bool, i64, &[u8])]) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-
     let mut order: Vec<usize> = (0..coins.len()).collect();
     order.sort_by(|&a, &b| {
         coins[a]
@@ -303,23 +304,82 @@ pub fn hash_serialized_3(coins: &[([u8; 32], u32, u32, bool, i64, &[u8])]) -> [u
             .cmp(&coins[b].0)
             .then(coins[a].1.cmp(&coins[b].1))
     });
-    let mut body = Vec::new();
+    let mut writer = OrderedHashSerialized3::new();
     for index in order {
         let (txid, vout, height, coinbase, amount, script) = coins[index];
-        body.extend_from_slice(&txid);
-        body.extend_from_slice(&vout.to_le_bytes());
-        let height_coinbase = (height << 1) | u32::from(coinbase);
-        body.extend_from_slice(&height_coinbase.to_le_bytes());
-        body.extend_from_slice(&amount.to_le_bytes());
-        write_compact_size(script.len(), &mut body);
-        body.extend_from_slice(script);
+        writer
+            .push(txid, vout, height, coinbase, amount, script)
+            .expect("sorted coins are in cursor order");
     }
-    let first = Sha256::digest(&body);
-    let second = Sha256::digest(first);
-    let mut display = [0u8; 32];
-    display.copy_from_slice(&second);
-    display.reverse();
-    display
+    writer.finish()
+}
+
+/// Streaming `hash_serialized_3`. Coins must already be in Core cursor order.
+pub struct OrderedHashSerialized3 {
+    hasher: sha2::Sha256,
+    last: Option<([u8; 32], u32)>,
+}
+
+impl OrderedHashSerialized3 {
+    pub fn new() -> Self {
+        use sha2::Digest;
+        Self {
+            hasher: sha2::Sha256::new(),
+            last: None,
+        }
+    }
+
+    pub fn push(
+        &mut self,
+        txid: [u8; 32],
+        vout: u32,
+        height: u32,
+        coinbase: bool,
+        amount: i64,
+        script: &[u8],
+    ) -> UtxoCommitmentResult<()> {
+        if let Some((prev_txid, prev_vout)) = self.last
+            && (txid, vout) <= (prev_txid, prev_vout)
+        {
+            return Err(UtxoCommitmentError::VerificationFailed(
+                "UTXO coins are not in Core cursor order".to_string(),
+            ));
+        }
+        self.last = Some((txid, vout));
+        let mut coin = Vec::with_capacity(48 + script.len());
+        append_txout_ser(&mut coin, &txid, vout, height, coinbase, amount, script);
+        use sha2::Digest;
+        self.hasher.update(&coin);
+        Ok(())
+    }
+
+    pub fn finish(self) -> [u8; 32] {
+        use sha2::Digest;
+        let first = self.hasher.finalize();
+        let second = sha2::Sha256::digest(first);
+        let mut display = [0u8; 32];
+        display.copy_from_slice(&second);
+        display.reverse();
+        display
+    }
+}
+
+fn append_txout_ser(
+    body: &mut Vec<u8>,
+    txid: &[u8; 32],
+    vout: u32,
+    height: u32,
+    coinbase: bool,
+    amount: i64,
+    script: &[u8],
+) {
+    body.extend_from_slice(txid);
+    body.extend_from_slice(&vout.to_le_bytes());
+    let height_coinbase = (height << 1) | u32::from(coinbase);
+    body.extend_from_slice(&height_coinbase.to_le_bytes());
+    body.extend_from_slice(&amount.to_le_bytes());
+    write_compact_size(script.len(), body);
+    body.extend_from_slice(script);
 }
 
 fn write_compact_size(len: usize, out: &mut Vec<u8>) {
@@ -335,6 +395,13 @@ fn write_compact_size(len: usize, out: &mut Vec<u8>) {
         out.push(0xff);
         out.extend_from_slice(&(len as u64).to_le_bytes());
     }
+}
+
+/// `block_header_hash` is internal byte order. Pin strings are Core display order.
+pub fn internal_block_hash_matches_display(internal: &[u8; 32], display_hex: &str) -> bool {
+    let mut display = display_hash_bytes(display_hex);
+    display.reverse();
+    display == *internal
 }
 
 pub fn display_hash_bytes(hex_display: &str) -> [u8; 32] {

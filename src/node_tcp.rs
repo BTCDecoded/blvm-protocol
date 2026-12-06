@@ -75,6 +75,8 @@ pub enum ProtocolMessage {
     UTXOSet(UTXOSetMessage),
     GetUtxoTipCheck(GetUtxoTipCheckMessage),
     UtxoTipCheck(UtxoTipCheckMessage),
+    GetUtxoChunk(GetUtxoChunkMessage),
+    UtxoChunk(UtxoChunkMessage),
     GetUTXOProof(GetUTXOProofMessage),
     UTXOProof(UTXOProofMessage),
     GetFilteredBlock(GetFilteredBlockMessage),
@@ -134,7 +136,8 @@ pub use crate::network::NetworkAddress;
 // former local definitions, so bincode wire format is preserved verbatim).
 pub use crate::{
     BlockMessage, CompactBlockMessage, FilterPreferences, GetFilteredBlockMessage,
-    GetUTXOProofMessage, GetUTXOSetMessage, GetUtxoTipCheckMessage, TxMessage, UTXOCommitment,
+    GetUTXOProofMessage, GetUTXOSetMessage, GetUtxoChunkMessage, GetUtxoTipCheckMessage, TxMessage,
+    UTXOCommitment, UtxoChunkMessage, UtxoCoinWire,
     UTXOProofMessage, UtxoTipCheckMessage,
     UTXOSetMessage,
 };
@@ -771,6 +774,8 @@ impl TcpFramedParser {
                 payload,
             )?)),
             cmd::UTXOTIP => Ok(ProtocolMessage::UtxoTipCheck(bincode::deserialize(payload)?)),
+            cmd::GETUTXOCHUNK => Ok(ProtocolMessage::GetUtxoChunk(bincode::deserialize(payload)?)),
+            cmd::UTXOCHUNK => Ok(ProtocolMessage::UtxoChunk(bincode::deserialize(payload)?)),
             cmd::GETUTXOPROOF => Ok(ProtocolMessage::GetUTXOProof(bincode::deserialize(
                 payload,
             )?)),
@@ -965,6 +970,8 @@ impl TcpFramedParser {
             ProtocolMessage::UTXOSet(msg) => (cmd::UTXOSET, bincode::serialize(msg)?),
             ProtocolMessage::GetUtxoTipCheck(msg) => (cmd::GETUTXOTIP, bincode::serialize(msg)?),
             ProtocolMessage::UtxoTipCheck(msg) => (cmd::UTXOTIP, bincode::serialize(msg)?),
+            ProtocolMessage::GetUtxoChunk(msg) => (cmd::GETUTXOCHUNK, bincode::serialize(msg)?),
+            ProtocolMessage::UtxoChunk(msg) => (cmd::UTXOCHUNK, bincode::serialize(msg)?),
             ProtocolMessage::GetUTXOProof(msg) => (cmd::GETUTXOPROOF, bincode::serialize(msg)?),
             ProtocolMessage::UTXOProof(msg) => (cmd::UTXOPROOF, bincode::serialize(msg)?),
             ProtocolMessage::GetFilteredBlock(msg) => {

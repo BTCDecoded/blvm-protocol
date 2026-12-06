@@ -55,6 +55,36 @@ pub struct UtxoTipCheckMessage {
     pub commitment: UTXOCommitment,
 }
 
+/// One coin in a UTXO set download. `txid` is internal byte order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UtxoCoinWire {
+    pub txid: Hash,
+    pub vout: u32,
+    pub height: u32,
+    pub coinbase: bool,
+    pub amount: i64,
+    pub script: Vec<u8>,
+}
+
+/// Ask for one ordered slice of the UTXO set at a height and block hash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetUtxoChunkMessage {
+    pub height: u64,
+    pub block_hash: Hash,
+    pub chunk_index: u32,
+    pub chunk_size: u32,
+}
+
+/// Ordered coins. `chunk_count` is the number of slices in the whole set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UtxoChunkMessage {
+    pub height: u64,
+    pub block_hash: Hash,
+    pub chunk_index: u32,
+    pub chunk_count: u32,
+    pub coins: Vec<UtxoCoinWire>,
+}
+
 /// FilterPreferences - Configure spam filtering
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FilterPreferences {

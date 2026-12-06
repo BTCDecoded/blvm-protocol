@@ -1,8 +1,8 @@
 # UTXO commitment threat model
 
-This note says what each check can defend, and what the current startup path actually runs. Peer attestation is agreement among queried peers. It is not a proof of the UTXO set.
+This note says what each check can defend, and what the startup path runs. Peer attestation is agreement among queried peers. It is not a proof of the UTXO set.
 
-The startup task runs only when `NodeConfig.utxo_commitments` is set. Omitting that section does not start commitment sync.
+The startup task runs only when `NodeConfig.utxo_commitments` is set. Omitting that section does not start commitment sync. Normal IBD still starts from `Node::start_components`.
 
 ## What each check defends
 
@@ -17,58 +17,84 @@ The startup task runs only when `NodeConfig.utxo_commitments` is set. Omitting t
 - the expanded target is within the network proof-of-work limit
 - accumulated chain work meets the network minimum copied from Bitcoin Core `chainparams.cpp`
 
-A chain mined at regtest difficulty fails these checks on mainnet. Proof of work does not say the UTXO set is complete or correctly summed.
+`execute_initial_sync` calls this through `verify_consensus_commitment` before it downloads coins. A chain mined at regtest difficulty fails these checks on mainnet. Proof of work does not say the UTXO set is complete or correctly summed.
+
+### Downloaded set
+
+After peers agree, `download_matching_set` requests `getutxochunk` until `chunk_count`. Coins must arrive in txid then vout order. `SnapshotChecker` recomputes the sparse Merkle root, the coin count, and `hash_serialized_3`, then `require_recomputed_commitment` and `verify_exact_supply` must match the agreed commitment. A membership proof does not prove the set is complete.
+
+The request height is the header-chain tip. A peer serves its live UTXO set only when the request height and the 80-byte header hash are that peer's chain tip. It can also serve coins it stored for an accepted snapshot at that snapshot's height and block hash. `safety_margin` is not applied to this height. Neither side keeps the UTXO set from 2016 blocks earlier.
+
+Each chunk is 1024 coins. The receiver drops the chunk after insert. The sparse tree keeps one hashed leaf per coin, so the check is not bounded to one chunk of memory. The node writes those coins to the `utxo_commitment_snapshot` tree and folds the same bytes into a MuHash. On failure the tree is cleared.
+
+`hash_serialized_3` sorts by txid then vout and hashes the Core `TxOutSer` layout. It has not been checked against a live `gettxoutsetinfo` result.
+
+The `utxo-proof-verification` feature is a separate path. When that feature is enabled, `execute_initial_sync` returns after `accept_commitment_proofs` and does not download the set. The default build leaves that feature off.
 
 ### Pinned hash
 
-`accept_snapshot_hash` compares a caller-supplied `hash_serialized_3` with the mainnet assumeutxo rows copied from Bitcoin Core `chainparams.cpp` at heights 840000, 880000, 910000, and 935000. A mismatch fails for every policy, including Minimal.
+`accept_snapshot_hash` compares the recomputed `hash_serialized_3` with the mainnet assumeutxo rows copied from Bitcoin Core `chainparams.cpp` at heights 840000, 880000, 910000, and 935000. A mismatch fails for every policy, including Minimal. At a pinned height the commitment block hash must also match the pin.
 
-At any other height, Minimal (`AnchorPolicy::PeerAttestationOnly`) may accept peer agreement. Standard and Paranoid (`AnchorPolicy::RequirePin`) reject that height.
-
-`hash_serialized_3` sorts coins by txid then vout and hashes the Core `TxOutSer` layout. It has not been checked against a live `gettxoutsetinfo` result. The pin check is not called from `execute_initial_sync` or from node startup, so a running node does not yet enforce it.
+At any other height, Minimal (`AnchorPolicy::PeerAttestationOnly`) may accept peer agreement. Standard and Paranoid (`AnchorPolicy::RequirePin`) reject that height. `SnapshotChecker::finish` applies that mapping before the commitment is returned.
 
 ### Peer attestation
 
 `find_consensus` groups whole commitments, including block hash. Every member of a group must be identical. The agreement threshold uses the number of peers queried, so a silent peer stays in the denominator. Requests run concurrently and time out.
 
-Diversity limits apply when peers are built from addresses: at most `max_peers_per_asn` from the optional offline ASN file, and at most that many peers in one IPv4 /16 or /24.
+Diversity limits apply when peers are built from addresses: at most `max_peers_per_asn` from the optional offline ASN file, and at most that many peers in one IPv4 /16 or /24. Country and implementation diversity are not enforced.
 
 This is a count of matching replies. Silence, collusion, or a missing ASN file changes who is counted. It does not prove the set.
 
-### Background validation and tip cross-check
+### Supply
 
-`compare_snapshot_with_replay` compares caller-supplied MuHash and Merkle root bytes. A mismatch logs and clears `UTXO_COMMITMENT_SERVING`. `note_tip_cross_check_mismatch` clears the same flag when `tip_cross_check_matches` is false for one peer at the same height and block hash.
+`verify_supply` rejects a total above `blvm_consensus::economic::total_supply` at that height. Exact equality is `verify_exact_supply` against the total this node computed from the coins it inserted. A mainnet `total_amount` from a Core node was not available. The test at height 840000 checks the schedule ceiling. It does not claim a measured supply.
 
-The commitment startup task does not start the IBD replay, does not call either function, and does not schedule `getutxotip`. The wire handler logs that a tip-check message is not answered. Wallet and RPC paths do not yet read the serving flag.
+### Background validation
 
-`SyncMode::Genesis` makes `execute_initial_sync` refuse a peer commitment. It does not itself start IBD.
+Hybrid, and Paranoid verification, arm a replay target at the snapshot height. The engine MuHash fold finalizes when `folded_through` equals that height and compares the digest with the MuHash accumulated during download. Equal MuHash means the same coins. A second Merkle root of the replayed set is not built on that path. The same root is passed on both sides of `compare_snapshot_with_replay`, so a root match is not an independent check.
+
+A match or a mismatch clears the snapshot overlay and the snapshot tree. `gettxout` then reads chainstate. A mismatch also clears `UTXO_COMMITMENT_SERVING` and logs. A match leaves that flag set. The flag means the snapshot overlay may be used. It does not fail every RPC.
+
+If the engine validation tip is already past the snapshot when the snapshot is accepted, or a later fold moves past that height without landing on it, the overlay is cleared and the snapshot is not served. There is no saved MuHash for a height the folder already passed.
+
+`SyncMode::Genesis` makes the commitment task return without requesting a peer set. It does not start IBD. IBD is the existing component startup.
+
+`SyncMode::PeerConsensus` with a verification level other than Paranoid does not arm the replay target. The overlay stays until a tip mismatch or a process restart. Standard and the config default are Hybrid, so the default arms the replay.
+
+### Tip cross-check
+
+After a commitment is accepted, the node waits 10 minutes, then repeats. It asks up to 10 connected TCP peers for `getutxotip` at tip minus 6. The local side is the accepted snapshot, and only when that snapshot's height and block hash are exactly that header. A timeout is silence. One returned commitment that fails `tip_cross_check_matches` clears the overlay, clears the snapshot tree, and clears `UTXO_COMMITMENT_SERVING`.
+
+The live UTXO set is the chain tip. This node cannot rebuild the set at an arbitrary earlier height, so tip minus 6 is checked only when the stored snapshot is that block.
+
+### What `gettxout` serves
+
+While the overlay is on and `utxo_commitment_serving_allowed` is true, `gettxout` reads `utxo_commitment_snapshot` before chainstate. When the overlay is off, or the flag is false, `gettxout` does not read that tree. Other RPC methods do not read it. Consensus prevout reads do not read it.
 
 ## Sync mode
 
 | Mode | Proof of work | Pinned hash | Peer attestation | Background validation |
 | --- | --- | --- | --- | --- |
-| PeerConsensus | Header checks when the caller passes a chain into `verify_header_chain` | Not required by this mode | Required to accept a commitment | Not part of this mode |
-| Hybrid (config default) | Same header checks | Required when the caller uses Standard or Paranoid and calls `accept_snapshot_hash` | Same peer count as PeerConsensus on the current `execute_initial_sync` path | The serving flag exists. Replay is not started. |
-| Genesis | The normal IBD path, outside this function | Not used | Refused. `execute_initial_sync` returns an error | Not started here |
+| PeerConsensus | Header checks inside `verify_consensus_commitment` | Required at Standard and Paranoid. Minimal may accept an unpinned height after the download matches | Required before the download | Not armed unless verification is Paranoid |
+| Hybrid (config default) | Same header checks | Same pin rule | Same peer count, then the download must match | Replay target armed. Overlay served until the fold compares, the fold has already passed the height, or a tip check disagrees |
+| Genesis | The normal IBD path, outside this task | Not used | Refused | Not started by this task |
 
-`InitialSync::from_config` keeps the configured mode. `InitialSync::new` still selects PeerConsensus and Standard.
+`InitialSync::new`, `with_filter`, `with_spam_filter`, and `UtxoCommitmentsConfig` select Hybrid.
 
 ## Verification level
 
 | Level | Proof of work | Pinned hash | Peer attestation | Background validation |
 | --- | --- | --- | --- | --- |
-| Minimal | Header checks still apply when invoked | A pinned height must match. An unpinned height may be accepted on peer agreement alone | Enough to accept an unpinned height | Not implied by this level |
-| Standard (config default) | Header checks when invoked | `accept_snapshot_hash` rejects an unpinned height | Not sufficient by itself at an unpinned height | Not implied by this level |
-| Paranoid | Same as Standard | Same as Standard | Same as Standard | The level name expects a genesis replay. This build does not start one from the commitment task |
-
-Supply checks are separate from these levels. `verify_supply` rejects a total above the subsidy schedule. Exact equality is only `verify_exact_supply` against a total this node computed. A mainnet `total_amount` from a Core node was not available, so that fixture test is ignored.
-
-A self-consistent fake set with a fake root fails `require_recomputed_commitment`, because the root is recomputed from the coins. That check runs only when the caller ingests the set. Startup still returns the peer commitment without that ingest.
+| Minimal | Header checks still apply | A pinned height must match. An unpinned height may be accepted after the download matches the commitment | Enough for an unpinned height | Armed only when the sync mode is Hybrid |
+| Standard (config default) | Header checks apply | An unpinned height is rejected | Not sufficient by itself at an unpinned height | Armed when the sync mode is Hybrid |
+| Paranoid | Same as Standard | Same as Standard | Same as Standard | Replay target armed even if the sync mode is PeerConsensus |
 
 ## What this build does not claim
 
 - Peer agreement is not a proof that the UTXO set is the network's set.
-- A release pin is not enforced on the live sync path yet.
 - `hash_serialized_3` is not known to match Core's coin-database cursor on a real set.
-- Background validation does not yet replay from genesis, and a tip mismatch is not yet requested on a timer.
-- Clearing the serving flag does not yet stop wallet or RPC responses.
+- No measured mainnet `total_amount` is checked. The supply test is the subsidy ceiling.
+- Tip minus 6 is the stored snapshot when that snapshot is six blocks behind the tip. It is not a historical UTXO rebuild.
+- A node whose engine validation is already past the snapshot does not compare MuHash. It does not serve that snapshot.
+- Genesis mode does not start IBD.
+- Enabling `utxo-proof-verification` skips the full-set download.

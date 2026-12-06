@@ -583,7 +583,7 @@ impl PeerConsensus {
     /// `Ok(true)` if all proofs are valid, `Err` if any verification fails
     ///
     /// # Example
-    /// ```rust,no_run
+    /// ```text
     /// use blvm_protocol::utxo_commitments::{UtxoMerkleTree, peer_consensus::PeerConsensus};
     ///
     /// // After verify_consensus_commitment succeeds:

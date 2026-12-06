@@ -10,8 +10,6 @@
 
 use crate::spam_filter::{SpamBreakdown, SpamFilter, SpamFilterConfig, SpamSummary, SpamType};
 #[cfg(feature = "utxo-commitments")]
-use crate::utxo_commitments::config::{SyncMode, UtxoCommitmentsConfig, VerificationLevel};
-#[cfg(feature = "utxo-commitments")]
 use crate::utxo_commitments::data_structures::{
     UtxoCommitment, UtxoCommitmentError, UtxoCommitmentResult,
 };
@@ -19,6 +17,8 @@ use crate::utxo_commitments::data_structures::{
 use crate::utxo_commitments::merkle_tree::UtxoMerkleTree;
 #[cfg(feature = "utxo-commitments")]
 use crate::utxo_commitments::network_integration::UtxoCommitmentsNetworkClient;
+#[cfg(feature = "utxo-commitments")]
+use crate::utxo_commitments::config::{SyncMode, UtxoCommitmentsConfig, VerificationLevel};
 use crate::utxo_commitments::peer_consensus::{ConsensusConfig, PeerConsensus, PeerInfo};
 #[cfg(feature = "utxo-commitments")]
 use blvm_consensus::types::{
@@ -39,16 +39,13 @@ impl InitialSync {
         Self {
             peer_consensus: PeerConsensus::new(config),
             spam_filter: SpamFilter::new(),
-            sync_mode: SyncMode::PeerConsensus,
+            sync_mode: SyncMode::Hybrid,
             verification_level: VerificationLevel::Standard,
         }
     }
 
     /// Build sync from the deployment config, including mode and verification level.
-    pub fn from_config(
-        config: UtxoCommitmentsConfig,
-        network: blvm_consensus::types::Network,
-    ) -> Self {
+    pub fn from_config(config: UtxoCommitmentsConfig, network: blvm_consensus::types::Network) -> Self {
         let consensus = config.to_consensus_config();
         Self {
             peer_consensus: PeerConsensus::new(consensus).with_network(network),
@@ -71,7 +68,7 @@ impl InitialSync {
         Self {
             peer_consensus: PeerConsensus::new(config),
             spam_filter,
-            sync_mode: SyncMode::PeerConsensus,
+            sync_mode: SyncMode::Hybrid,
             verification_level: VerificationLevel::Standard,
         }
     }
@@ -80,7 +77,7 @@ impl InitialSync {
         Self {
             peer_consensus: PeerConsensus::new(config),
             spam_filter: SpamFilter::with_config(spam_filter_config),
-            sync_mode: SyncMode::PeerConsensus,
+            sync_mode: SyncMode::Hybrid,
             verification_level: VerificationLevel::Standard,
         }
     }
@@ -128,12 +125,11 @@ impl InitialSync {
             .cloned()
             .collect();
 
-        // Step 2: Determine checkpoint height from the verified header chain.
-        // Peer tip queries (version/start_height aggregation) are not wired yet; the
-        // header chain tip minus safety margin is the supported checkpoint path (REV-P-14).
+        // Step 2: The downloadable set is the header-chain tip. A peer can serve
+        // its live UTXO set only at that height and block hash. safety_margin is
+        // not applied here: neither side keeps the UTXO set from 2016 blocks ago.
         let checkpoint_height = if !header_chain.is_empty() {
-            let tip = header_chain.len() as Natural - 1;
-            tip.saturating_sub(self.peer_consensus.config.safety_margin)
+            header_chain.len() as Natural - 1
         } else {
             return Err(UtxoCommitmentError::VerificationFailed(
                 "No header chain available for checkpoint selection".to_string(),
@@ -180,8 +176,28 @@ impl InitialSync {
             return Ok(commitment);
         }
 
-        // Step 7: Return verified commitment
-        Ok(consensus.commitment)
+        // Step 7: Download the set from one peer, recompute the root, and check
+        // the release pin. A peer whose bytes do not match the agreed commitment
+        // is skipped. The commitment is not usable before a peer succeeds.
+        let mut last_err = UtxoCommitmentError::VerificationFailed(
+            "no peer sent a UTXO set that matches the commitment".to_string(),
+        );
+        for (_info, peer_id) in &diverse_with_ids {
+            match download_matching_set(
+                network_client,
+                peer_id,
+                checkpoint_height,
+                checkpoint_hash,
+                &consensus.commitment,
+                self.verification_level,
+            )
+            .await
+            {
+                Ok(()) => return Ok(consensus.commitment.clone()),
+                Err(err) => last_err = err,
+            }
+        }
+        Err(last_err)
     }
 
     /// Complete sync from checkpoint to current tip
@@ -471,7 +487,7 @@ impl InitialSync {
 ///
 /// # Example
 ///
-/// ```rust
+/// ```text
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// use blvm_consensus::block::connect_block;
 /// use blvm_protocol::utxo_commitments::{UtxoMerkleTree, update_commitments_after_block};
@@ -599,5 +615,116 @@ fn compute_tx_id(tx: &Transaction) -> HashType {
 
 /// Compute block header hash (double SHA256)
 fn compute_block_hash(header: &BlockHeader) -> HashType {
-    super::wide_header_hash(header)
+    blvm_consensus::block::block_header_hash(header)
+}
+
+async fn download_matching_set<C: UtxoCommitmentsNetworkClient>(
+    network_client: &C,
+    peer_id: &str,
+    height: Natural,
+    block_hash: HashType,
+    commitment: &UtxoCommitment,
+    level: VerificationLevel,
+) -> UtxoCommitmentResult<()> {
+    let mut checker = SnapshotChecker::new()?;
+    let mut index = 0u32;
+    let mut chunk_count = 1u32;
+    while index < chunk_count {
+        let chunk = network_client
+            .request_utxo_chunk(
+                peer_id,
+                height,
+                block_hash,
+                index,
+                crate::utxo_commitments::network_integration::UTXO_COIN_CHUNK_LEN,
+            )
+            .await?;
+        if index == 0 {
+            if chunk.chunk_count == 0 {
+                return Err(UtxoCommitmentError::VerificationFailed(
+                    "UTXO set download reported no chunks".to_string(),
+                ));
+            }
+            chunk_count = chunk.chunk_count;
+        } else if chunk.chunk_count != chunk_count || chunk.chunk_index != index {
+            return Err(UtxoCommitmentError::VerificationFailed(
+                "UTXO set chunk index does not continue the download".to_string(),
+            ));
+        }
+        for coin in &chunk.coins {
+            checker.push(coin)?;
+        }
+        index += 1;
+    }
+    checker.finish(commitment, level)?;
+    Ok(())
+}
+
+/// Recomputes the Merkle root and `hash_serialized_3` from coins in cursor order.
+pub struct SnapshotChecker {
+    tree: UtxoMerkleTree,
+    hash: crate::utxo_commitments::verification::OrderedHashSerialized3,
+}
+
+impl SnapshotChecker {
+    pub fn new() -> UtxoCommitmentResult<Self> {
+        Ok(Self {
+            tree: UtxoMerkleTree::new()?,
+            hash: crate::utxo_commitments::verification::OrderedHashSerialized3::new(),
+        })
+    }
+
+    pub fn push(
+        &mut self,
+        coin: &crate::utxo_commitments::network_integration::UtxoCoinRecord,
+    ) -> UtxoCommitmentResult<()> {
+        self.hash.push(
+            coin.txid,
+            coin.vout,
+            coin.height,
+            coin.coinbase,
+            coin.amount,
+            &coin.script,
+        )?;
+        let utxo = blvm_consensus::types::UTXO {
+            value: coin.amount,
+            script_pubkey: coin.script.clone().into(),
+            height: u64::from(coin.height),
+            is_coinbase: coin.coinbase,
+        };
+        self.tree.insert(
+            blvm_consensus::types::OutPoint {
+                hash: coin.txid,
+                index: coin.vout,
+            },
+            utxo,
+        )?;
+        Ok(())
+    }
+
+    pub fn finish(
+        self,
+        commitment: &UtxoCommitment,
+        level: VerificationLevel,
+    ) -> UtxoCommitmentResult<[u8; 32]> {
+        use crate::utxo_commitments::verification::{
+            AnchorPolicy, accept_snapshot_hash, internal_block_hash_matches_display,
+            mainnet_assumeutxo_pin,
+        };
+        self.tree.require_recomputed_commitment(commitment)?;
+        let hash_serialized = self.hash.finish();
+        let policy = match level {
+            VerificationLevel::Minimal => AnchorPolicy::PeerAttestationOnly,
+            VerificationLevel::Standard | VerificationLevel::Paranoid => AnchorPolicy::RequirePin,
+        };
+        accept_snapshot_hash(policy, commitment.block_height, &hash_serialized, true)?;
+        if let Some(pin) = mainnet_assumeutxo_pin(commitment.block_height)
+            && !internal_block_hash_matches_display(&commitment.block_hash, pin.block_hash_display)
+        {
+            return Err(UtxoCommitmentError::VerificationFailed(
+                "snapshot block hash does not match the release pin".to_string(),
+            ));
+        }
+        Ok(hash_serialized)
+    }
 }

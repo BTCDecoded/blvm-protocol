@@ -465,14 +465,91 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "no Core node answered gettxoutsetinfo; do not invent total_amount at an assumeutxo height"]
-    fn mainnet_assumeutxo_supply_is_at_or_below_the_subsidy_schedule() {
-        // Core chainparams assumeutxo row: height 840000,
-        // blockhash 0000000000000000000320283a032748cef8227873ff4872689bf23f1cda83a5.
-        // total_amount is not in chainparams. Read it from a Core node at that
-        // height (`gettxoutsetinfo`) and compare with verify_supply before
-        // removing this ignore.
-        let _height = 840_000u64;
+    fn supply_at_an_assumeutxo_height_cannot_exceed_the_schedule() {
+        use blvm_consensus::economic::total_supply;
+        let height = 840_000u64;
+        let schedule = total_supply(height) as u64;
+        let at_ceiling = UtxoCommitment::new([0; 32], schedule, 1, height, [0; 32]);
+        assert!(verify_supply(&at_ceiling).unwrap());
+        let over = UtxoCommitment::new([0; 32], schedule + 1, 1, height, [0; 32]);
+        assert!(verify_supply(&over).is_err());
+    }
+
+    #[test]
+    fn downloaded_coins_must_match_the_commitment_and_a_pin() {
+        use blvm_protocol::utxo_commitments::config::VerificationLevel;
+        use blvm_protocol::utxo_commitments::initial_sync::SnapshotChecker;
+        use blvm_protocol::utxo_commitments::network_integration::UtxoCoinRecord;
+
+        let coin = UtxoCoinRecord {
+            txid: [4; 32],
+            vout: 0,
+            height: 1,
+            coinbase: true,
+            amount: 50_000,
+            script: vec![0x51],
+        };
+        let mut tree = UtxoMerkleTree::new().unwrap();
+        tree.insert(
+            OutPoint {
+                hash: coin.txid,
+                index: coin.vout,
+            },
+            UTXO {
+                value: coin.amount,
+                script_pubkey: coin.script.clone().into(),
+                height: u64::from(coin.height),
+                is_coinbase: coin.coinbase,
+            },
+        )
+        .unwrap();
+        let commitment = tree.generate_commitment([9; 32], 100);
+        let mut checker = SnapshotChecker::new().unwrap();
+        checker.push(&coin).unwrap();
+        assert!(
+            checker
+                .finish(&commitment, VerificationLevel::Minimal)
+                .is_ok()
+        );
+
+        let mut swapped = commitment.clone();
+        swapped.merkle_root = [0xab; 32];
+        let mut checker = SnapshotChecker::new().unwrap();
+        checker.push(&coin).unwrap();
+        assert!(
+            checker
+                .finish(&swapped, VerificationLevel::Minimal)
+                .is_err()
+        );
+
+        let mut pinned = tree.generate_commitment([9; 32], 840_000);
+        let mut checker = SnapshotChecker::new().unwrap();
+        checker.push(&coin).unwrap();
+        assert!(
+            checker
+                .finish(&pinned, VerificationLevel::Standard)
+                .is_err()
+        );
+        pinned.block_height = 100;
+        let mut checker = SnapshotChecker::new().unwrap();
+        checker.push(&coin).unwrap();
+        assert!(
+            checker
+                .finish(&pinned, VerificationLevel::Standard)
+                .is_err()
+        );
+
+        let mut later = UtxoCoinRecord {
+            txid: [3; 32],
+            ..coin.clone()
+        };
+        let mut checker = SnapshotChecker::new().unwrap();
+        checker.push(&coin).unwrap();
+        assert!(checker.push(&later).is_err());
+        later.txid = [5; 32];
+        let mut checker = SnapshotChecker::new().unwrap();
+        checker.push(&coin).unwrap();
+        checker.push(&later).unwrap();
     }
 
     #[test]
