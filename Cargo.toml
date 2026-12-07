@@ -21,9 +21,9 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
-blvm-consensus = { version = ">=0.1, <1" }
+blvm-consensus = { version = "0.1" }
 # Spec-lock for #[spec_locked] annotations (UTXO commitments 11.4)
-blvm-spec-lock = { version = ">=0.1, <1", default-features = false, optional = true }
+blvm-spec-lock = { version = "0.1", default-features = false, optional = true }
 
 # Serialization - EXACT VERSIONS for security
 serde = { version = "=1.0.228", features = ["derive"] }  # Updated for iroh 0.95 compatibility
@@ -41,7 +41,7 @@ sha2 = "=0.10.9"
 siphasher = "=0.3"
 # ripemd is not used directly in blvm-protocol; blvm-consensus owns OP_HASH160 via its ripemd dep.
 # Pure-Rust secp256k1 (same implementation used by blvm-consensus).
-blvm-secp256k1 = { version = ">=0.1, <1" }
+blvm-secp256k1 = { version = "0.1" }
 hex = "=0.4.3"  # For hex encoding/decoding
 chacha20poly1305 = { version = "=0.10.1", optional = true }  # BIP324 v2 encrypted transport
 aead = { version = "=0.5.2", optional = true }               # AEAD trait for ChaCha20Poly1305
@@ -105,8 +105,8 @@ protocol-verification = []
 spec-lock = ["dep:blvm-spec-lock"]
 
 [dev-dependencies]
-blvm-primitives = { version = ">=0.1, <1", default-features = false }
-blvm-secp256k1 = { version = ">=0.1, <1" }
+blvm-primitives = { version = "0.1", default-features = false }
+blvm-secp256k1 = { version = "0.1" }
 
 # Fast release: opt-level 2 for iteration (matches blvm/blvm-node/blvm-consensus)
 [profile.release-fast]

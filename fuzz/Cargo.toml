@@ -16,7 +16,7 @@ path = "src/lib.rs"
 bincode = "=1.3.3"
 # Fuzz the in-tree crate; blvm-consensus matches blvm-protocol root (crates.io version pin).
 # [patch.crates-io] mirrors ../Cargo.toml for local monorepo; CI strip removes it.
-blvm-consensus = { version = ">=0.1, <1", features = ["utxo-commitments", "ctv"] }
+blvm-consensus = { version = "0.1", features = ["utxo-commitments", "ctv"] }
 blvm-protocol = { path = "..", features = ["utxo-commitments", "bip324", "production"] }
 libfuzzer-sys = "0.4"
 
