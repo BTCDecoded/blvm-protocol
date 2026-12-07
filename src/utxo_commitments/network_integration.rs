@@ -45,6 +45,9 @@ pub trait UtxoCommitmentsNetworkClient: Send + Sync {
 
     /// Download one ordered slice of the UTXO set. Coins inside and across
     /// chunks are in Core cursor order. The caller drops the chunk after use.
+    ///
+    /// Older clients keep this default and receive an error. A node that
+    /// downloads chunks overrides it.
     fn request_utxo_chunk(
         &self,
         peer_id: &str,
@@ -54,7 +57,14 @@ pub trait UtxoCommitmentsNetworkClient: Send + Sync {
         chunk_size: u32,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = UtxoCommitmentResult<UtxoCoinChunk>> + Send + '_>,
-    >;
+    > {
+        let _ = (peer_id, height, block_hash, chunk_index, chunk_size);
+        Box::pin(async {
+            Err(UtxoCommitmentError::InvalidUtxo(
+                "this client does not download UTXO chunks".to_string(),
+            ))
+        })
+    }
 
     /// Request filtered block from a peer
     fn request_filtered_block(
@@ -266,5 +276,66 @@ mod verify_tests {
         };
 
         assert!(process_and_verify_filtered_block(&filtered_block, 100, &spam_filter).unwrap());
+    }
+
+    struct OlderClient;
+
+    impl UtxoCommitmentsNetworkClient for OlderClient {
+        fn request_utxo_set(
+            &self,
+            _peer_id: &str,
+            _height: Natural,
+            _block_hash: HashType,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = UtxoCommitmentResult<UtxoCommitment>> + Send + '_>,
+        > {
+            Box::pin(async { Err(UtxoCommitmentError::InvalidUtxo("unused".to_string())) })
+        }
+
+        fn request_filtered_block(
+            &self,
+            _peer_id: &str,
+            _block_hash: HashType,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = UtxoCommitmentResult<FilteredBlock>> + Send + '_>,
+        > {
+            Box::pin(async { Err(UtxoCommitmentError::InvalidUtxo("unused".to_string())) })
+        }
+
+        fn request_full_block(
+            &self,
+            _peer_id: &str,
+            _block_hash: HashType,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = UtxoCommitmentResult<FullBlock>> + Send + '_>,
+        > {
+            Box::pin(async { Err(UtxoCommitmentError::InvalidUtxo("unused".to_string())) })
+        }
+
+        fn get_peer_ids(&self) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn an_older_client_still_implements_the_trait() {
+        use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+
+        fn empty(_: *const ()) {}
+        fn clone_raw(ptr: *const ()) -> RawWaker {
+            RawWaker::new(ptr, &VTABLE)
+        }
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone_raw, empty, empty, empty);
+
+        let client = OlderClient;
+        let mut fut = std::pin::pin!(client.request_utxo_chunk("peer", 1, [0u8; 32], 0, 1024));
+        let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
+        let mut cx = Context::from_waker(&waker);
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(Err(UtxoCommitmentError::InvalidUtxo(msg))) => {
+                assert!(msg.contains("does not download UTXO chunks"));
+            }
+            other => panic!("expected the default error, got {other:?}"),
+        }
     }
 }
