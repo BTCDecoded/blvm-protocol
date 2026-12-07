@@ -25,7 +25,7 @@ After peers agree, `download_matching_set` requests `getutxochunk` until `chunk_
 
 The request height is the header-chain tip. A peer serves its live UTXO set only when the request height and the 80-byte header hash are that peer's chain tip. It can also serve coins it stored for an accepted snapshot at that snapshot's height and block hash. `safety_margin` is not applied to this height. Neither side keeps the UTXO set from 2016 blocks earlier.
 
-Each chunk is 1024 coins. The receiver drops the chunk after insert. The sparse tree keeps one hashed leaf per coin, so the check is not bounded to one chunk of memory. The node writes those coins to the `utxo_commitment_snapshot` tree and folds the same bytes into a MuHash. On failure the tree is cleared.
+Each chunk request asks for 1024 coins. The receiver drops the chunk after the checker inserts it. The sparse tree keeps one hashed leaf per coin, so the check is not bounded to one chunk of memory. The node stores a peer's coins in `utxo_commitment_snapshot` and folds the same bytes into a MuHash. The next peer starts by clearing that tree, and the MuHash is replaced only after the clear returns. A clear that fails aborts that download and leaves the MuHash unchanged. If every peer fails, the capture is cancelled and the sink is dropped. A coin that cannot be stored fails that download.
 
 `hash_serialized_3` sorts by txid then vout and hashes the Core `TxOutSer` layout. It has not been checked against a live `gettxoutsetinfo` result.
 
@@ -63,13 +63,15 @@ If the engine validation tip is already past the snapshot when the snapshot is a
 
 ### Tip cross-check
 
-After a commitment is accepted, the node waits 10 minutes, then repeats. It asks up to 10 connected TCP peers for `getutxotip` at tip minus 6. The local side is the accepted snapshot, and only when that snapshot's height and block hash are exactly that header. A timeout is silence. One returned commitment that fails `tip_cross_check_matches` clears the overlay, clears the snapshot tree, and clears `UTXO_COMMITMENT_SERVING`.
+After a commitment is accepted, the overlay stays off until one connected TCP peer returns `getutxotip` for that snapshot and `tip_cross_check_matches` succeeds. Total silence, including an empty peer list, leaves the overlay off. The node retries after 10 minutes. One returned commitment that fails the check clears the overlay, the snapshot tree, and `UTXO_COMMITMENT_SERVING`.
 
-The live UTXO set is the chain tip. This node cannot rebuild the set at an arbitrary earlier height, so tip minus 6 is checked only when the stored snapshot is that block.
+After the overlay is on, the node repeats that ask, and also asks for tip minus 6 when a stored commitment exists at that header and that header is not the snapshot already checked. A timeout then stays silence. A mismatch still clears the overlay, the tree, and the serving flag.
+
+The live UTXO set is the chain tip. This node cannot rebuild the set at an arbitrary earlier height. A cleared snapshot is not answered as an empty chunk. Chunk requests for that height fall through to the chain tip, which refuses a height that is not the tip.
 
 ### What `gettxout` serves
 
-While the overlay is on and `utxo_commitment_serving_allowed` is true, `gettxout` reads `utxo_commitment_snapshot` before chainstate. When the overlay is off, or the flag is false, `gettxout` does not read that tree. Other RPC methods do not read it. Consensus prevout reads do not read it.
+`gettxout` reads `utxo_commitment_snapshot` only when the overlay is on, serving is allowed, the chain tip height is the snapshot height, and the 80-byte header hash is the snapshot block hash. A mempool spend of that outpoint returns null before the snapshot is read. Confirmations use the same count as chainstate: zero when the coin height is above the tip, otherwise tip height minus coin height plus one. When the tip has moved, `gettxout` does not read that tree. Other RPC methods do not read it. Consensus prevout reads do not read it.
 
 ## Sync mode
 
@@ -94,7 +96,7 @@ While the overlay is on and `utxo_commitment_serving_allowed` is true, `gettxout
 - Peer agreement is not a proof that the UTXO set is the network's set.
 - `hash_serialized_3` is not known to match Core's coin-database cursor on a real set.
 - No measured mainnet `total_amount` is checked. The supply test is the subsidy ceiling.
-- Tip minus 6 is the stored snapshot when that snapshot is six blocks behind the tip. It is not a historical UTXO rebuild.
+- Tip minus 6 is checked when a stored commitment exists at that header. It is not a historical UTXO rebuild. The served snapshot is checked at its own height while the overlay is on.
 - A node whose engine validation is already past the snapshot does not compare MuHash. It does not serve that snapshot.
 - Genesis mode does not start IBD.
 - Enabling `utxo-proof-verification` skips the full-set download.
