@@ -10,6 +10,8 @@
 
 use crate::spam_filter::{SpamBreakdown, SpamFilter, SpamFilterConfig, SpamSummary, SpamType};
 #[cfg(feature = "utxo-commitments")]
+use crate::utxo_commitments::config::{SyncMode, UtxoCommitmentsConfig, VerificationLevel};
+#[cfg(feature = "utxo-commitments")]
 use crate::utxo_commitments::data_structures::{
     UtxoCommitment, UtxoCommitmentError, UtxoCommitmentResult,
 };
@@ -17,8 +19,6 @@ use crate::utxo_commitments::data_structures::{
 use crate::utxo_commitments::merkle_tree::UtxoMerkleTree;
 #[cfg(feature = "utxo-commitments")]
 use crate::utxo_commitments::network_integration::UtxoCommitmentsNetworkClient;
-#[cfg(feature = "utxo-commitments")]
-use crate::utxo_commitments::config::{SyncMode, UtxoCommitmentsConfig, VerificationLevel};
 use crate::utxo_commitments::peer_consensus::{ConsensusConfig, PeerConsensus, PeerInfo};
 #[cfg(feature = "utxo-commitments")]
 use blvm_consensus::types::{
@@ -45,7 +45,10 @@ impl InitialSync {
     }
 
     /// Build sync from the deployment config, including mode and verification level.
-    pub fn from_config(config: UtxoCommitmentsConfig, network: blvm_consensus::types::Network) -> Self {
+    pub fn from_config(
+        config: UtxoCommitmentsConfig,
+        network: blvm_consensus::types::Network,
+    ) -> Self {
         let consensus = config.to_consensus_config();
         Self {
             peer_consensus: PeerConsensus::new(consensus).with_network(network),

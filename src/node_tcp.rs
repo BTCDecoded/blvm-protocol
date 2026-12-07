@@ -137,9 +137,8 @@ pub use crate::network::NetworkAddress;
 pub use crate::{
     BlockMessage, CompactBlockMessage, FilterPreferences, GetFilteredBlockMessage,
     GetUTXOProofMessage, GetUTXOSetMessage, GetUtxoChunkMessage, GetUtxoTipCheckMessage, TxMessage,
-    UTXOCommitment, UtxoChunkMessage, UtxoCoinWire,
-    UTXOProofMessage, UtxoTipCheckMessage,
-    UTXOSetMessage,
+    UTXOCommitment, UTXOProofMessage, UTXOSetMessage, UtxoChunkMessage, UtxoCoinWire,
+    UtxoTipCheckMessage,
 };
 
 /// Version message
@@ -773,8 +772,12 @@ impl TcpFramedParser {
             cmd::GETUTXOTIP => Ok(ProtocolMessage::GetUtxoTipCheck(bincode::deserialize(
                 payload,
             )?)),
-            cmd::UTXOTIP => Ok(ProtocolMessage::UtxoTipCheck(bincode::deserialize(payload)?)),
-            cmd::GETUTXOCHUNK => Ok(ProtocolMessage::GetUtxoChunk(bincode::deserialize(payload)?)),
+            cmd::UTXOTIP => Ok(ProtocolMessage::UtxoTipCheck(bincode::deserialize(
+                payload,
+            )?)),
+            cmd::GETUTXOCHUNK => Ok(ProtocolMessage::GetUtxoChunk(bincode::deserialize(
+                payload,
+            )?)),
             cmd::UTXOCHUNK => Ok(ProtocolMessage::UtxoChunk(bincode::deserialize(payload)?)),
             cmd::GETUTXOPROOF => Ok(ProtocolMessage::GetUTXOProof(bincode::deserialize(
                 payload,
