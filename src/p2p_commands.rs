@@ -30,6 +30,8 @@ pub mod cmd {
     pub const GETPKGTXNS: &str = "getpkgtxns";
     pub const GETUTXOPROOF: &str = "getutxoproof";
     pub const GETUTXOSET: &str = "getutxoset";
+    pub const GETUTXOCHUNK: &str = "getutxochunk";
+    pub const GETUTXOTIP: &str = "getutxotip";
     pub const GETBLOCKS: &str = "getblocks";
     pub const HEADERS: &str = "headers";
     pub const INV: &str = "inv";
@@ -62,6 +64,8 @@ pub mod cmd {
     pub const TX: &str = "tx";
     pub const UTXOPROOF: &str = "utxoproof";
     pub const UTXOSET: &str = "utxoset";
+    pub const UTXOCHUNK: &str = "utxochunk";
+    pub const UTXOTIP: &str = "utxotip";
     pub const VERACK: &str = "verack";
     pub const VERSION: &str = "version";
     pub const WTXIDRELAY: &str = "wtxidrelay";

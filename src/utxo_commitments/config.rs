@@ -71,6 +71,9 @@ pub struct UtxoCommitmentsConfig {
     pub spam_filter: crate::spam_filter::SpamFilterConfigSerializable,
     /// Storage preferences
     pub storage: StorageConfig,
+    /// Optional offline ASN prefix file (`address/prefix asn` per line).
+    #[serde(default)]
+    pub asn_map_path: Option<std::path::PathBuf>,
 }
 
 /// Serializable version of ConsensusConfig
@@ -83,6 +86,13 @@ pub struct ConsensusConfigSerializable {
     pub safety_margin: u64,
     #[serde(default = "default_shuffle_peers")]
     pub shuffle_peers: bool,
+    /// Per-peer UTXO commitment reply timeout, in seconds.
+    #[serde(default = "default_request_timeout_secs")]
+    pub request_timeout_secs: u64,
+}
+
+fn default_request_timeout_secs() -> u64 {
+    10
 }
 
 fn default_shuffle_peers() -> bool {
@@ -99,6 +109,7 @@ impl From<ConsensusConfigSerializable> for ConsensusConfig {
             max_peers_per_asn: serializable.max_peers_per_asn,
             safety_margin: serializable.safety_margin,
             shuffle_peers: serializable.shuffle_peers,
+            request_timeout: std::time::Duration::from_secs(serializable.request_timeout_secs),
         }
     }
 }
@@ -113,6 +124,7 @@ impl From<ConsensusConfig> for ConsensusConfigSerializable {
             max_peers_per_asn: config.max_peers_per_asn,
             safety_margin: config.safety_margin,
             shuffle_peers: config.shuffle_peers,
+            request_timeout_secs: config.request_timeout.as_secs(),
         }
     }
 }
@@ -122,7 +134,7 @@ impl From<ConsensusConfig> for ConsensusConfigSerializable {
 impl Default for UtxoCommitmentsConfig {
     fn default() -> Self {
         Self {
-            sync_mode: SyncMode::PeerConsensus,
+            sync_mode: SyncMode::Hybrid,
             verification_level: VerificationLevel::Standard,
             consensus: ConsensusConfigSerializable {
                 min_peers: 5,
@@ -131,9 +143,11 @@ impl Default for UtxoCommitmentsConfig {
                 max_peers_per_asn: 2,
                 safety_margin: 2016,
                 shuffle_peers: true,
+                request_timeout_secs: default_request_timeout_secs(),
             },
             spam_filter: crate::spam_filter::SpamFilterConfigSerializable::default(),
             storage: StorageConfig::default(),
+            asn_map_path: None,
         }
     }
 }

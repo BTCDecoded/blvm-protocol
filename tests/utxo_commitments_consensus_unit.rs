@@ -208,11 +208,14 @@ mod tests {
             GENESIS_BLOCK_HASH_INTERNAL,
         );
 
-        let result = (verify_supply(&valid_commitment).is_ok()
-            && verify_header_chain(&[genesis_header.clone()]).is_ok()
-            && verify_commitment_block_hash(&valid_commitment, &genesis_header).is_ok())
-            as i64;
-        assert_eq!(result, 1, "Valid genesis commitment should return 1");
+        assert!(verify_supply(&valid_commitment).is_ok());
+        assert!(verify_commitment_block_hash(&valid_commitment, &genesis_header).is_ok());
+        // One genesis header does not reach mainnet nMinimumChainWork.
+        let chain = verify_header_chain(blvm_consensus::types::Network::Mainnet, &[genesis_header]);
+        assert!(
+            chain.is_err(),
+            "a single genesis header is below mainnet minimum chain work"
+        );
     }
 
     #[test]
@@ -234,16 +237,21 @@ mod tests {
 
         // Empty headers -> 0
         let commitment = UtxoCommitment::new([0; 32], 5000000000, 1, 0, [0; 32]);
-        assert!(verify_header_chain(&[]).is_err());
+        assert!(verify_header_chain(blvm_consensus::types::Network::Mainnet, &[]).is_err());
 
-        // Wrong supply -> 0
-        let bad_supply = UtxoCommitment::new([0; 32], 999, 1, 0, [0; 32]);
+        // Above the subsidy schedule fails. A smaller total is allowed by the ceiling.
+        let schedule = total_supply(0) as u64;
+        let bad_supply = UtxoCommitment::new([0; 32], schedule.saturating_add(1), 1, 0, [0; 32]);
         assert!(verify_supply(&bad_supply).is_err());
+        let below = UtxoCommitment::new([0; 32], 999, 1, 0, [0; 32]);
+        assert!(verify_supply(&below).is_ok());
+        assert!(verify_exact_supply(&below, 999).is_ok());
+        assert!(verify_exact_supply(&below, 1000).is_err());
 
         // Height out of bounds: commitment says height 5 but we only have 1 header (height 0)
         let supply_at_5 = total_supply(5) as u64;
         let height_oob = UtxoCommitment::new([0; 32], supply_at_5, 1, 5, [0; 32]);
-        assert!(verify_supply(&height_oob).is_ok()); // supply matches economic total at h=5
+        assert!(verify_supply(&height_oob).is_ok()); // equal to the schedule, so within the ceiling
         assert!(verify_commitment_block_hash(&height_oob, &header).is_err()); // block_hash [0;32] != hash(header)
     }
 
@@ -428,5 +436,275 @@ mod tests {
         let is_valid2 =
             UtxoMerkleTree::verify_utxo_proof(&commitment, &outpoint2, &utxo2, proof2).unwrap();
         assert!(is_valid2, "Second UTXO proof should verify");
+    }
+
+    #[test]
+    fn regtest_difficulty_chain_is_rejected_on_mainnet() {
+        use blvm_consensus::block::{block_header_hash, genesis_block};
+        use blvm_consensus::pow::meet_regtest_proof_of_work;
+        use blvm_consensus::types::{BlockHeader, Network};
+        use blvm_protocol::utxo_commitments::verification::verify_header_chain;
+
+        let genesis = genesis_block(Network::Mainnet).header.clone();
+        let mut child = BlockHeader {
+            version: 1,
+            prev_block_hash: block_header_hash(&genesis),
+            merkle_root: [0; 32],
+            timestamp: genesis.timestamp.saturating_add(600),
+            bits: 0x207f_ffff,
+            nonce: 0,
+        };
+        meet_regtest_proof_of_work(&mut child);
+
+        let err = verify_header_chain(Network::Mainnet, &[genesis, child]).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("expected") || message.contains("proof-of-work limit"),
+            "regtest difficulty must fail mainnet bits or the pow limit, got {message}"
+        );
+    }
+
+    #[test]
+    fn supply_at_an_assumeutxo_height_cannot_exceed_the_schedule() {
+        use blvm_consensus::economic::total_supply;
+        let height = 840_000u64;
+        let schedule = total_supply(height) as u64;
+        let at_ceiling = UtxoCommitment::new([0; 32], schedule, 1, height, [0; 32]);
+        assert!(verify_supply(&at_ceiling).unwrap());
+        let over = UtxoCommitment::new([0; 32], schedule + 1, 1, height, [0; 32]);
+        assert!(verify_supply(&over).is_err());
+    }
+
+    #[test]
+    fn downloaded_coins_must_match_the_commitment_and_a_pin() {
+        use blvm_protocol::utxo_commitments::config::VerificationLevel;
+        use blvm_protocol::utxo_commitments::initial_sync::SnapshotChecker;
+        use blvm_protocol::utxo_commitments::network_integration::UtxoCoinRecord;
+
+        let coin = UtxoCoinRecord {
+            txid: [4; 32],
+            vout: 0,
+            height: 1,
+            coinbase: true,
+            amount: 50_000,
+            script: vec![0x51],
+        };
+        let mut tree = UtxoMerkleTree::new().unwrap();
+        tree.insert(
+            OutPoint {
+                hash: coin.txid,
+                index: coin.vout,
+            },
+            UTXO {
+                value: coin.amount,
+                script_pubkey: coin.script.clone().into(),
+                height: u64::from(coin.height),
+                is_coinbase: coin.coinbase,
+            },
+        )
+        .unwrap();
+        let commitment = tree.generate_commitment([9; 32], 100);
+        let mut checker = SnapshotChecker::new().unwrap();
+        checker.push(&coin).unwrap();
+        assert!(
+            checker
+                .finish(&commitment, VerificationLevel::Minimal)
+                .is_ok()
+        );
+
+        let mut swapped = commitment.clone();
+        swapped.merkle_root = [0xab; 32];
+        let mut checker = SnapshotChecker::new().unwrap();
+        checker.push(&coin).unwrap();
+        assert!(
+            checker
+                .finish(&swapped, VerificationLevel::Minimal)
+                .is_err()
+        );
+
+        let mut pinned = tree.generate_commitment([9; 32], 840_000);
+        let mut checker = SnapshotChecker::new().unwrap();
+        checker.push(&coin).unwrap();
+        assert!(
+            checker
+                .finish(&pinned, VerificationLevel::Standard)
+                .is_err()
+        );
+        pinned.block_height = 100;
+        let mut checker = SnapshotChecker::new().unwrap();
+        checker.push(&coin).unwrap();
+        assert!(
+            checker
+                .finish(&pinned, VerificationLevel::Standard)
+                .is_err()
+        );
+
+        let mut later = UtxoCoinRecord {
+            txid: [3; 32],
+            ..coin.clone()
+        };
+        let mut checker = SnapshotChecker::new().unwrap();
+        checker.push(&coin).unwrap();
+        assert!(checker.push(&later).is_err());
+        later.txid = [5; 32];
+        let mut checker = SnapshotChecker::new().unwrap();
+        checker.push(&coin).unwrap();
+        checker.push(&later).unwrap();
+    }
+
+    #[test]
+    fn find_consensus_uses_queried_peers_and_block_hash() {
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let engine = PeerConsensus::new(ConsensusConfig {
+            min_peers: 1,
+            consensus_threshold: 0.8,
+            shuffle_peers: false,
+            ..ConsensusConfig::default()
+        });
+        let agreed = UtxoCommitment::new([9; 32], 100, 1, 10, [1; 32]);
+        let other_hash = UtxoCommitment::new([9; 32], 100, 1, 10, [2; 32]);
+
+        let peer = |i: u8| PeerInfo {
+            address: IpAddr::V4(Ipv4Addr::new(10, 0, 0, i)),
+            asn: Some(u32::from(i)),
+            country: None,
+            implementation: None,
+            subnet: u32::from(i),
+        };
+        let reply = |i: u8, commitment: &UtxoCommitment| PeerCommitment {
+            peer_info: peer(i),
+            commitment: commitment.clone(),
+        };
+
+        for queried in 1..12 {
+            let required = ((queried as f64) * 0.8).ceil() as usize;
+            for responders in 0..=queried {
+                let replies: Vec<_> = (1..=responders).map(|i| reply(i as u8, &agreed)).collect();
+                let result = engine.find_consensus(replies, queried);
+                assert_eq!(
+                    result.is_ok(),
+                    responders >= required,
+                    "queried {queried} responders {responders} required {required}"
+                );
+            }
+        }
+
+        let split: Vec<_> = (1..=5)
+            .map(|i| reply(i, &agreed))
+            .chain((6..=10).map(|i| reply(i, &other_hash)))
+            .collect();
+        assert!(engine.find_consensus(split, 10).is_err());
+    }
+
+    #[test]
+    fn slash24_and_asn_map_limit_peer_diversity() {
+        use std::io::Write;
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let mut path = std::env::temp_dir();
+        path.push(format!("blvm-asn-map-{}.txt", std::process::id()));
+        {
+            let mut file = std::fs::File::create(&path).unwrap();
+            writeln!(file, "# test map\n10.0.0.0/8 64500\n").unwrap();
+        }
+        let table = AsnTable::load(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let ip = IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3));
+        assert_eq!(table.lookup(ip), Some(64500));
+        let info = PeerInfo::from_address(ip, &table);
+        assert_eq!(info.asn, Some(64500));
+
+        let engine = PeerConsensus::new(ConsensusConfig {
+            max_peers_per_asn: 1,
+            target_peers: 10,
+            shuffle_peers: false,
+            ..ConsensusConfig::default()
+        });
+        let peers = vec![
+            PeerInfo {
+                address: IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)),
+                asn: Some(1),
+                country: None,
+                implementation: None,
+                subnet: 1,
+            },
+            PeerInfo {
+                address: IpAddr::V4(Ipv4Addr::new(1, 2, 3, 9)),
+                asn: Some(2),
+                country: None,
+                implementation: None,
+                subnet: 2,
+            },
+        ];
+        let diverse = engine.discover_diverse_peers(peers);
+        assert_eq!(
+            diverse.len(),
+            1,
+            "same /24 is one peer even when /16 fields differ"
+        );
+    }
+
+    #[test]
+    fn colluding_peers_fake_root_fails_recompute() {
+        let mut honest = UtxoMerkleTree::new().unwrap();
+        let outpoint = OutPoint {
+            hash: [4; 32],
+            index: 0,
+        };
+        let utxo = UTXO {
+            value: 50_000,
+            script_pubkey: vec![0x51].into(),
+            height: 1,
+            is_coinbase: false,
+        };
+        honest.insert(outpoint, utxo.clone()).unwrap();
+        let mut claimed = honest.generate_commitment([7; 32], 1);
+        claimed.merkle_root = [0xab; 32];
+
+        let mut downloaded = UtxoMerkleTree::new().unwrap();
+        downloaded.ingest_chunks([vec![(outpoint, utxo)]]).unwrap();
+        assert!(downloaded.require_recomputed_commitment(&claimed).is_err());
+    }
+
+    #[test]
+    fn unpinned_peer_agreement_is_only_accepted_for_minimal() {
+        use blvm_protocol::utxo_commitments::verification::{
+            AnchorPolicy, accept_snapshot_hash, display_hash_bytes, hash_serialized_3,
+            mainnet_assumeutxo_pin,
+        };
+
+        let fake = [0x11; 32];
+        assert!(accept_snapshot_hash(AnchorPolicy::PeerAttestationOnly, 100, &fake, true).is_ok());
+        assert!(accept_snapshot_hash(AnchorPolicy::RequirePin, 100, &fake, true).is_err());
+
+        let pin = mainnet_assumeutxo_pin(840_000).unwrap();
+        let good = display_hash_bytes(pin.hash_serialized_display);
+        assert!(accept_snapshot_hash(AnchorPolicy::RequirePin, 840_000, &good, true).is_ok());
+        assert!(accept_snapshot_hash(AnchorPolicy::RequirePin, 840_000, &fake, true).is_err());
+        assert!(
+            accept_snapshot_hash(AnchorPolicy::PeerAttestationOnly, 840_000, &fake, true).is_err()
+        );
+
+        let coin_a = ([1u8; 32], 0u32, 1u32, false, 5i64, &b"\x51"[..]);
+        let coin_b = ([2u8; 32], 0u32, 1u32, false, 7i64, &b"\x52"[..]);
+        assert_eq!(
+            hash_serialized_3(&[coin_a, coin_b]),
+            hash_serialized_3(&[coin_b, coin_a])
+        );
+        assert_ne!(
+            hash_serialized_3(&[coin_a, coin_b]),
+            hash_serialized_3(&[coin_a])
+        );
+    }
+
+    #[test]
+    fn tip_cross_check_requires_the_same_commitment() {
+        use blvm_protocol::utxo_commitments::verification::tip_cross_check_matches;
+        let local = UtxoCommitment::new([1; 32], 10, 1, 5, [2; 32]);
+        let same = local.clone();
+        let other = UtxoCommitment::new([3; 32], 10, 1, 5, [2; 32]);
+        assert!(tip_cross_check_matches(&local, &same));
+        assert!(!tip_cross_check_matches(&local, &other));
     }
 }

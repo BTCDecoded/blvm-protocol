@@ -13,7 +13,9 @@ use crate::utxo_commitments::network_integration::UtxoCommitmentsNetworkClient;
 #[cfg(feature = "utxo-commitments")]
 use crate::utxo_commitments::verification::{verify_header_chain, verify_supply};
 #[cfg(feature = "utxo-commitments")]
-use blvm_consensus::types::{BlockHeader, Hash, Natural};
+use blvm_consensus::block::block_header_hash;
+#[cfg(feature = "utxo-commitments")]
+use blvm_consensus::types::{BlockHeader, Hash, Natural, Network};
 #[cfg(feature = "utxo-commitments")]
 #[cfg(feature = "spec-lock")]
 use blvm_spec_lock::spec_locked;
@@ -23,6 +25,87 @@ use sparse_merkle_tree::MerkleProof;
 use std::collections::{HashMap, HashSet};
 #[cfg(feature = "utxo-commitments")]
 use std::net::IpAddr;
+
+/// Offline ASN prefixes. One `address/prefix asn` per line. `#` starts a comment.
+///
+/// IPv4 only. A missing file leaves every lookup empty, so `max_peers_per_asn` does not fire.
+#[derive(Debug, Clone, Default)]
+pub struct AsnTable {
+    v4: Vec<(u32, u32, u32)>,
+}
+
+impl AsnTable {
+    pub fn load(path: &std::path::Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("ASN map {}: {e}", path.display()))?;
+        let mut table = Self { v4: Vec::new() };
+        for (line_no, raw) in text.lines().enumerate() {
+            let line = raw.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            let mut parts = line.split_whitespace();
+            let cidr = parts
+                .next()
+                .ok_or_else(|| format!("ASN map line {}: missing prefix", line_no + 1))?;
+            let asn: u32 = parts
+                .next()
+                .ok_or_else(|| format!("ASN map line {}: missing asn", line_no + 1))?
+                .parse()
+                .map_err(|e| format!("ASN map line {}: {e}", line_no + 1))?;
+            let (start, end) =
+                parse_ipv4_cidr(cidr).map_err(|e| format!("ASN map line {}: {e}", line_no + 1))?;
+            table.v4.push((start, end, asn));
+        }
+        Ok(table)
+    }
+
+    pub fn lookup(&self, ip: IpAddr) -> Option<u32> {
+        let IpAddr::V4(v4) = ip else {
+            return None;
+        };
+        let addr = u32::from(v4);
+        self.v4
+            .iter()
+            .find(|(start, end, _)| addr >= *start && addr <= *end)
+            .map(|(_, _, asn)| *asn)
+    }
+}
+
+fn parse_ipv4_cidr(cidr: &str) -> Result<(u32, u32), String> {
+    let (addr, prefix) = cidr
+        .split_once('/')
+        .ok_or_else(|| format!("expected address/prefix, got {cidr}"))?;
+    let ip: std::net::Ipv4Addr = addr.parse().map_err(|e| format!("bad IPv4 {addr}: {e}"))?;
+    let bits: u32 = prefix
+        .parse()
+        .map_err(|e| format!("bad prefix {prefix}: {e}"))?;
+    if bits > 32 {
+        return Err(format!("prefix {bits} is larger than 32"));
+    }
+    let ip = u32::from(ip);
+    let mask = if bits == 0 {
+        0
+    } else {
+        u32::MAX << (32 - bits)
+    };
+    let start = ip & mask;
+    let end = start | !mask;
+    Ok((start, end))
+}
+
+fn ipv4_slash24(ip: IpAddr) -> u32 {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            u32::from_be_bytes([o[0], o[1], o[2], 0])
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            ((s[0] as u32) << 16) | (s[1] as u32)
+        }
+    }
+}
 
 /// Peer information for diversity tracking
 #[derive(Debug, Clone)]
@@ -35,6 +118,17 @@ pub struct PeerInfo {
 }
 
 impl PeerInfo {
+    /// Address, ASN from `asn_table`, and the /16 used for diversity.
+    pub fn from_address(address: IpAddr, asn_table: &AsnTable) -> Self {
+        Self {
+            address,
+            asn: asn_table.lookup(address),
+            country: None,
+            implementation: None,
+            subnet: Self::extract_subnet(address),
+        }
+    }
+
     /// Extract /16 subnet from IP address
     pub fn extract_subnet(ip: IpAddr) -> u32 {
         match ip {
@@ -88,6 +182,8 @@ pub struct ConsensusConfig {
     /// Shuffle peers before diversity selection (eclipse resistance). Default: true.
     /// Set to false for deterministic tests or formal verification.
     pub shuffle_peers: bool,
+    /// How long to wait for one peer's UTXO commitment reply.
+    pub request_timeout: std::time::Duration,
 }
 
 impl Default for ConsensusConfig {
@@ -99,6 +195,7 @@ impl Default for ConsensusConfig {
             max_peers_per_asn: 2,
             safety_margin: 2016, // ~2 weeks of blocks
             shuffle_peers: true,
+            request_timeout: std::time::Duration::from_secs(10),
         }
     }
 }
@@ -106,12 +203,24 @@ impl Default for ConsensusConfig {
 /// Peer consensus manager
 pub struct PeerConsensus {
     pub config: ConsensusConfig,
+    network: Network,
 }
 
 impl PeerConsensus {
-    /// Create a new peer consensus manager
+    /// Create a new peer consensus manager.
+    ///
+    /// Header checks use mainnet until [`Self::with_network`] selects another network.
     pub fn new(config: ConsensusConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            network: Network::Mainnet,
+        }
+    }
+
+    /// Select the network whose genesis, retarget, and minimum chain work are enforced.
+    pub fn with_network(mut self, network: Network) -> Self {
+        self.network = network;
+        self
     }
 
     /// Discover diverse peers
@@ -134,23 +243,30 @@ impl PeerConsensus {
         let mut diverse_peers = Vec::new();
         let mut seen_asn: HashMap<u32, usize> = HashMap::new();
         let mut seen_subnets: HashSet<u32> = HashSet::new();
+        let mut seen_slash24: HashSet<u32> = HashSet::new();
         let _seen_countries: HashSet<String> = HashSet::new();
 
         for peer in peers {
-            // Check ASN limit
-            if let Some(asn) = peer.asn {
-                let asn_count = seen_asn.entry(asn).or_insert(0);
-                if *asn_count >= self.config.max_peers_per_asn {
-                    continue; // Skip - too many peers from this ASN
-                }
-                *asn_count += 1;
+            // Check ASN limit. Peers with no ASN do not consume a bucket.
+            if let Some(asn) = peer.asn
+                && seen_asn.get(&asn).copied().unwrap_or(0) >= self.config.max_peers_per_asn
+            {
+                continue;
             }
 
-            // Check subnet (no peers from same /16)
+            // One peer per /16 (stored prefix) and one per /24 derived from the address.
             if seen_subnets.contains(&peer.subnet) {
-                continue; // Skip - duplicate subnet
+                continue;
+            }
+            let slash24 = ipv4_slash24(peer.address);
+            if seen_slash24.contains(&slash24) {
+                continue;
+            }
+            if let Some(asn) = peer.asn {
+                *seen_asn.entry(asn).or_insert(0) += 1;
             }
             seen_subnets.insert(peer.subnet);
+            seen_slash24.insert(slash24);
 
             // Add diverse peer
             diverse_peers.push(peer);
@@ -246,25 +362,32 @@ impl PeerConsensus {
         checkpoint_height: Natural,
         checkpoint_hash: Hash,
     ) -> Vec<PeerCommitment> {
-        let mut results = Vec::new();
-
+        let timeout = self.config.request_timeout;
+        let mut queries = Vec::with_capacity(peers.len());
         for (peer_info, peer_id) in peers {
-            match network_client
-                .request_utxo_set(peer_id, checkpoint_height, checkpoint_hash)
+            let info = peer_info.clone();
+            let id = peer_id.clone();
+            queries.push(async move {
+                match tokio::time::timeout(
+                    timeout,
+                    network_client.request_utxo_set(&id, checkpoint_height, checkpoint_hash),
+                )
                 .await
-            {
-                Ok(commitment) => results.push(PeerCommitment {
-                    peer_info: peer_info.clone(),
-                    commitment,
-                }),
-                Err(_) => {
-                    // Per-peer failure; consensus threshold handles partial failures.
-                    continue;
+                {
+                    Ok(Ok(commitment)) => Some(PeerCommitment {
+                        peer_info: info,
+                        commitment,
+                    }),
+                    _ => None,
                 }
-            }
+            });
         }
 
-        results
+        futures::future::join_all(queries)
+            .await
+            .into_iter()
+            .flatten()
+            .collect()
     }
 
     /// Find consensus among peer responses
@@ -275,26 +398,28 @@ impl PeerConsensus {
     pub fn find_consensus(
         &self,
         peer_commitments: Vec<PeerCommitment>,
+        queried_peers: usize,
     ) -> UtxoCommitmentResult<ConsensusResult> {
-        let total_peers = peer_commitments.len();
+        // Silence stays in the denominator. Responders alone must not lower the bar.
+        let total_peers = queried_peers;
         if total_peers < self.config.min_peers {
             return Err(UtxoCommitmentError::VerificationFailed(format!(
-                "Insufficient peers: got {}, need at least {}",
+                "Insufficient peers: queried {}, need at least {}",
                 total_peers, self.config.min_peers
             )));
         }
+        if peer_commitments.len() > queried_peers {
+            return Err(UtxoCommitmentError::VerificationFailed(format!(
+                "received {} commitments after querying {queried_peers}",
+                peer_commitments.len()
+            )));
+        }
 
-        // Group commitments by their values (merkle root + supply + count + height)
-        let mut commitment_groups: HashMap<(Hash, u64, u64, Natural), Vec<PeerCommitment>> =
-            HashMap::new();
+        // Group by the whole commitment, including block_hash.
+        let mut commitment_groups: HashMap<UtxoCommitment, Vec<PeerCommitment>> = HashMap::new();
 
         for peer_commitment in peer_commitments {
-            let key = (
-                peer_commitment.commitment.merkle_root,
-                peer_commitment.commitment.total_supply,
-                peer_commitment.commitment.utxo_count,
-                peer_commitment.commitment.block_height,
-            );
+            let key = peer_commitment.commitment.clone();
             commitment_groups
                 .entry(key)
                 .or_default()
@@ -302,8 +427,7 @@ impl PeerConsensus {
         }
 
         // Find group with highest agreement
-        type CommitmentKey = (Hash, u64, u64, Natural);
-        let mut best_group: Option<(&CommitmentKey, Vec<PeerCommitment>)> = None;
+        let mut best_group: Option<(&UtxoCommitment, Vec<PeerCommitment>)> = None;
         let mut best_agreement_count = 0;
 
         for (key, group) in commitment_groups.iter() {
@@ -362,8 +486,12 @@ impl PeerConsensus {
             )));
         }
 
-        // Return consensus result
         let commitment = group[0].commitment.clone();
+        if group.iter().any(|peer| peer.commitment != commitment) {
+            return Err(UtxoCommitmentError::VerificationFailed(
+                "consensus group members are not identical".to_string(),
+            ));
+        }
         let agreement_count = group.len();
         let agreement_ratio = agreement_count as f64 / total_peers as f64;
 
@@ -413,7 +541,7 @@ impl PeerConsensus {
         header_chain: &[BlockHeader],
     ) -> UtxoCommitmentResult<bool> {
         // 1. Verify header chain (PoW)
-        verify_header_chain(header_chain)?;
+        verify_header_chain(self.network, header_chain)?;
 
         // 2. Verify supply matches expected
         verify_supply(&consensus.commitment)?;
@@ -442,11 +570,10 @@ impl PeerConsensus {
 
     /// Verify UTXO proofs for critical UTXOs after consensus verification
     ///
-    /// This function should be called after `verify_consensus_commitment()` succeeds
-    /// to cryptographically verify that specific UTXOs exist in the consensus commitment.
-    ///
-    /// This prevents coin freezing attacks where malicious peers provide commitments
-    /// with correct total supply but missing/modified individual UTXOs.
+    /// Membership proofs show that the named outputs sit under the peer-supplied root.
+    /// They do not show that the root contains every output. Completeness is the
+    /// streamed download in `UtxoMerkleTree::ingest_chunks`, which recomputes the root
+    /// locally and requires equality with the commitment before the set is used.
     ///
     /// # Arguments
     /// * `consensus` - The verified consensus commitment
@@ -456,7 +583,7 @@ impl PeerConsensus {
     /// `Ok(true)` if all proofs are valid, `Err` if any verification fails
     ///
     /// # Example
-    /// ```rust,no_run
+    /// ```text
     /// use blvm_protocol::utxo_commitments::{UtxoMerkleTree, peer_consensus::PeerConsensus};
     ///
     /// // After verify_consensus_commitment succeeds:
@@ -561,7 +688,7 @@ impl PeerConsensus {
 
 /// Compute block header hash (double SHA256)
 fn compute_block_hash(header: &BlockHeader) -> Hash {
-    super::wide_header_hash(header)
+    block_header_hash(header)
 }
 
 /// Accept a commitment only when its per-UTXO proofs match. An empty list fails.

@@ -43,6 +43,19 @@ pub trait UtxoCommitmentsNetworkClient: Send + Sync {
         Box<dyn std::future::Future<Output = UtxoCommitmentResult<UtxoCommitment>> + Send + '_>,
     >;
 
+    /// Download one ordered slice of the UTXO set. Coins inside and across
+    /// chunks are in Core cursor order. The caller drops the chunk after use.
+    fn request_utxo_chunk(
+        &self,
+        peer_id: &str,
+        height: Natural,
+        block_hash: HashType,
+        chunk_index: u32,
+        chunk_size: u32,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = UtxoCommitmentResult<UtxoCoinChunk>> + Send + '_>,
+    >;
+
     /// Request filtered block from a peer
     fn request_filtered_block(
         &self,
@@ -168,9 +181,34 @@ fn verify_filtered_block_spam_filtering(
     Ok(())
 }
 
-/// Compute block header hash (double SHA256)
+/// One unspent output in Core `TxOutSer` field order.
+///
+/// `txid` is the serialized uint256 (internal byte order), the same bytes
+/// Core uses as the coins-database key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UtxoCoinRecord {
+    pub txid: HashType,
+    pub vout: u32,
+    pub height: u32,
+    pub coinbase: bool,
+    pub amount: i64,
+    pub script: Vec<u8>,
+}
+
+/// One ordered slice of the UTXO set. `chunk_count` is the whole transfer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UtxoCoinChunk {
+    pub chunk_index: u32,
+    pub chunk_count: u32,
+    pub coins: Vec<UtxoCoinRecord>,
+}
+
+/// Coins per `request_utxo_chunk` call. The receiver drops each chunk after insert.
+pub const UTXO_COIN_CHUNK_LEN: u32 = 1024;
+
+/// Compute block header hash (double SHA256 of the 80-byte header)
 fn compute_block_hash(header: &BlockHeader) -> HashType {
-    super::wide_header_hash(header)
+    blvm_consensus::block::block_header_hash(header)
 }
 
 #[cfg(all(test, feature = "utxo-commitments"))]

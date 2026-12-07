@@ -403,27 +403,13 @@ impl UtxoMerkleTree {
         ))
     }
 
-    /// Verify a UTXO commitment matches expected supply
-    ///
-    /// Compares the total supply in the commitment against the expected
-    /// Bitcoin supply at the given block height.
+    /// The commitment total must equal this tree's summed values, and that
+    /// total must not exceed the subsidy schedule.
     pub fn verify_commitment_supply(
         &self,
         commitment: &UtxoCommitment,
     ) -> UtxoCommitmentResult<bool> {
-        use blvm_consensus::economic::total_supply;
-
-        let expected_supply = total_supply(commitment.block_height) as u64;
-        let matches = commitment.total_supply == expected_supply;
-
-        if !matches {
-            return Err(UtxoCommitmentError::VerificationFailed(format!(
-                "Supply mismatch: commitment has {}, expected {}",
-                commitment.total_supply, expected_supply
-            )));
-        }
-
-        Ok(true)
+        crate::utxo_commitments::verification::verify_exact_supply(commitment, self.total_supply)
     }
 
     /// Rebuild tree from UtxoSet
@@ -436,6 +422,37 @@ impl UtxoMerkleTree {
             tree.insert(*outpoint, utxo.as_ref().clone())?;
         }
         Ok(tree)
+    }
+
+    /// Insert coins one chunk at a time. Each chunk is dropped after it is inserted,
+    /// so the buffer stays bounded by the chunk the caller built. The tree itself
+    /// holds the set.
+    pub fn ingest_chunks<I, C>(&mut self, chunks: I) -> UtxoCommitmentResult<()>
+    where
+        I: IntoIterator<Item = C>,
+        C: IntoIterator<Item = (blvm_consensus::types::OutPoint, blvm_consensus::types::UTXO)>,
+    {
+        for chunk in chunks {
+            for (outpoint, utxo) in chunk {
+                self.insert(outpoint, utxo)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The downloaded set is usable only when its recomputed root, count, and
+    /// supply equal the commitment peers agreed on.
+    pub fn require_recomputed_commitment(
+        &self,
+        commitment: &UtxoCommitment,
+    ) -> UtxoCommitmentResult<()> {
+        if self.root() != commitment.merkle_root || self.utxo_count() != commitment.utxo_count {
+            return Err(UtxoCommitmentError::VerificationFailed(
+                "recomputed UTXO set does not match the commitment root or count".to_string(),
+            ));
+        }
+        crate::utxo_commitments::verification::verify_exact_supply(commitment, self.total_supply)?;
+        Ok(())
     }
 
     /// Update tree from UtxoSet (incremental update)
