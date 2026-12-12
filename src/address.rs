@@ -182,6 +182,11 @@ impl BitcoinAddress {
         self.witness_version == 1 && self.witness_program.len() == 32
     }
 
+    /// Check if address is a Pay-to-Merkle-Root address (BIP 360 P2MR, witness v2, 32 bytes)
+    pub fn is_p2mr(&self) -> bool {
+        self.witness_version == 2 && self.witness_program.len() == 32
+    }
+
     /// Check if address is a SegWit address (P2WPKH or P2WSH)
     pub fn is_segwit(&self) -> bool {
         self.witness_version == 0
@@ -193,6 +198,7 @@ impl BitcoinAddress {
             (0, 20) => "P2WPKH",
             (0, 32) => "P2WSH",
             (1, 32) => "P2TR",
+            (2, 32) => "P2MR",
             _ => "Unknown",
         }
     }
@@ -310,5 +316,23 @@ mod tests {
         let p2tr = BitcoinAddress::new(Network::Mainnet, 1, vec![0; 32]).unwrap();
         assert_eq!(p2tr.address_type(), "P2TR");
         assert!(p2tr.is_taproot());
+        assert!(!p2tr.is_p2mr());
+
+        let p2mr = BitcoinAddress::new(Network::Mainnet, 2, vec![0x42; 32]).unwrap();
+        assert_eq!(p2mr.address_type(), "P2MR");
+        assert!(p2mr.is_p2mr());
+        assert!(!p2mr.is_taproot());
+        let encoded = p2mr.encode().unwrap();
+        assert!(
+            encoded.starts_with("bc1z"),
+            "mainnet P2MR must start with bc1z: {encoded}"
+        );
+        let decoded = BitcoinAddress::decode(&encoded).unwrap();
+        assert!(decoded.is_p2mr());
+        assert_eq!(decoded.witness_version, 2);
+        assert_eq!(decoded.witness_program, vec![0x42; 32]);
+
+        let p2mr_regtest = BitcoinAddress::new(Network::Regtest, 2, vec![0x42; 32]).unwrap();
+        assert!(p2mr_regtest.encode().unwrap().starts_with("bcrt1z"));
     }
 }

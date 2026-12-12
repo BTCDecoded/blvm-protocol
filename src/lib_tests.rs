@@ -403,3 +403,25 @@ fn test_feature_registry_access() {
     assert!(features.contains(&"segwit".to_string()));
     assert!(features.contains(&"taproot".to_string()));
 }
+
+#[test]
+fn test_hashcover_activation_propagation() {
+    use blvm_consensus::activation::IsForkActive;
+
+    let default_engine = BitcoinProtocolEngine::new(ProtocolVersion::Regtest).unwrap();
+    assert_eq!(default_engine.hashcover_activation_height(), None);
+    assert!(!default_engine.is_feature_active("hashcover", 1_000_000, 0));
+    let default_ctx = default_engine.connect_block_validation_context(None::<&[BlockHeader]>, 0);
+    assert!(!default_ctx.is_hashcover_active(1_000_000));
+
+    let active_engine = BitcoinProtocolEngine::new(ProtocolVersion::Regtest)
+        .unwrap()
+        .with_hashcover_activation_height(Some(250));
+    assert_eq!(active_engine.hashcover_activation_height(), Some(250));
+    assert!(!active_engine.is_feature_active("hashcover", 249, 0));
+    assert!(active_engine.is_feature_active("hashcover", 250, 0));
+    assert!(active_engine.is_feature_active("p2mr", 250, 0));
+    let active_ctx = active_engine.connect_block_validation_context(None::<&[BlockHeader]>, 0);
+    assert!(!active_ctx.is_hashcover_active(249));
+    assert!(active_ctx.is_hashcover_active(250));
+}

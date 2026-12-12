@@ -267,6 +267,7 @@ pub struct BitcoinProtocolEngine {
     protocol_version: ProtocolVersion,
     network_params: NetworkParameters,
     config: ProtocolConfig,
+    hashcover_activation_height: Option<u64>,
 }
 
 /// Bitcoin protocol versions
@@ -335,6 +336,7 @@ impl BitcoinProtocolEngine {
             protocol_version: version,
             network_params,
             config,
+            hashcover_activation_height: None,
         })
     }
 
@@ -364,7 +366,20 @@ impl BitcoinProtocolEngine {
         self
     }
 
-    /// Build consensus [`BlockValidationContext`] including signet challenge from network params.
+    /// Override the Hashcover (BIP 360 P2MR + `OP_CHECKSHRINCS*`) activation height.
+    /// `None` keeps Hashcover disabled (`u64::MAX`) on all networks.
+    pub fn with_hashcover_activation_height(mut self, height: Option<u64>) -> Self {
+        self.hashcover_activation_height = height;
+        self
+    }
+
+    /// Configured Hashcover activation height, if enabled (`None` = disabled).
+    pub fn hashcover_activation_height(&self) -> Option<u64> {
+        self.hashcover_activation_height
+    }
+
+    /// Build consensus [`BlockValidationContext`] including signet challenge and
+    /// configured consensus activation overrides (such as Hashcover).
     pub fn connect_block_validation_context<H: AsRef<BlockHeader>>(
         &self,
         recent_headers: Option<&[H]>,
@@ -374,7 +389,8 @@ impl BitcoinProtocolEngine {
             recent_headers,
             network_time,
             self.protocol_version.consensus_network(),
-        );
+        )
+        .with_hashcover_activation(self.hashcover_activation_height);
         ctx.signet_challenge = self.network_params.signet_challenge.clone();
         ctx
     }
@@ -558,6 +574,7 @@ impl BitcoinProtocolEngine {
                 self.protocol_version.consensus_network(),
                 None,
             )
+            .with_hashcover_activation(self.hashcover_activation_height)
         } else {
             self.connect_block_validation_context(recent_headers, network_time)
         };
@@ -600,6 +617,11 @@ impl BitcoinProtocolEngine {
 
     /// Check if a feature is active at a specific block height and timestamp
     pub fn is_feature_active(&self, feature: &str, height: u64, timestamp: u64) -> bool {
+        if feature == "hashcover" || feature == "p2mr" {
+            return self
+                .hashcover_activation_height
+                .is_some_and(|h| height >= h);
+        }
         let registry = features::FeatureRegistry::for_protocol(self.protocol_version);
         registry.is_feature_active(feature, height, timestamp)
     }
