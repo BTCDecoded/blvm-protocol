@@ -408,11 +408,37 @@ fn test_feature_registry_access() {
 fn test_hashcover_activation_propagation() {
     use blvm_consensus::activation::IsForkActive;
 
-    let default_engine = BitcoinProtocolEngine::new(ProtocolVersion::Regtest).unwrap();
-    assert_eq!(default_engine.hashcover_activation_height(), None);
-    assert!(!default_engine.is_feature_active("hashcover", 1_000_000, 0));
-    let default_ctx = default_engine.connect_block_validation_context(None::<&[BlockHeader]>, 0);
-    assert!(!default_ctx.is_hashcover_active(1_000_000));
+    // Non-regtest networks default to disabled.
+    for version in [
+        ProtocolVersion::BitcoinV1,
+        ProtocolVersion::Testnet3,
+        ProtocolVersion::Testnet4,
+        ProtocolVersion::Signet,
+    ] {
+        let default_engine = BitcoinProtocolEngine::new(version).unwrap();
+        assert_eq!(default_engine.hashcover_activation_height(), None);
+        assert!(!default_engine.is_feature_active("hashcover", 1_000_000, 0));
+        let default_ctx =
+            default_engine.connect_block_validation_context(None::<&[BlockHeader]>, 0);
+        assert!(!default_ctx.is_hashcover_active(1_000_000));
+    }
+
+    // Regtest defaults to active from height 1 (matching bitcoin-hashcover/bitcoin).
+    let regtest_default = BitcoinProtocolEngine::new(ProtocolVersion::Regtest).unwrap();
+    assert_eq!(regtest_default.hashcover_activation_height(), Some(1));
+    assert!(!regtest_default.is_feature_active("hashcover", 0, 0));
+    assert!(regtest_default.is_feature_active("hashcover", 1, 0));
+    let regtest_ctx = regtest_default.connect_block_validation_context(None::<&[BlockHeader]>, 0);
+    assert!(!regtest_ctx.is_hashcover_active(0));
+    assert!(regtest_ctx.is_hashcover_active(1));
+
+    // Explicit disable on Regtest via `with_hashcover_activation_height(None)`.
+    let regtest_off = BitcoinProtocolEngine::new(ProtocolVersion::Regtest)
+        .unwrap()
+        .with_hashcover_activation_height(None);
+    assert_eq!(regtest_off.hashcover_activation_height(), None);
+    let off_ctx = regtest_off.connect_block_validation_context(None::<&[BlockHeader]>, 0);
+    assert!(!off_ctx.is_hashcover_active(1_000_000));
 
     let active_engine = BitcoinProtocolEngine::new(ProtocolVersion::Regtest)
         .unwrap()

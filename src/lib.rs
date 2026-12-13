@@ -330,13 +330,15 @@ impl BitcoinProtocolEngine {
     pub fn with_config(version: ProtocolVersion, config: ProtocolConfig) -> Result<Self> {
         let consensus = ConsensusProof::new();
         let network_params = NetworkParameters::for_version(version)?;
+        let hashcover_activation_height =
+            blvm_consensus::activation::default_hashcover_activation(version.consensus_network());
 
         Ok(BitcoinProtocolEngine {
             consensus,
             protocol_version: version,
             network_params,
             config,
-            hashcover_activation_height: None,
+            hashcover_activation_height,
         })
     }
 
