@@ -31,6 +31,10 @@ pub struct InitialSync {
     spam_filter: SpamFilter,
     sync_mode: SyncMode,
     verification_level: VerificationLevel,
+    /// Optional Hashcover activation override (`None` = use network default, `Some(h)` = override).
+    hashcover_activation_height: Option<Option<u64>>,
+    /// Optional BIP 325 signet challenge script override.
+    signet_challenge: Option<Vec<u8>>,
 }
 
 impl InitialSync {
@@ -41,6 +45,8 @@ impl InitialSync {
             spam_filter: SpamFilter::new(),
             sync_mode: SyncMode::Hybrid,
             verification_level: VerificationLevel::Standard,
+            hashcover_activation_height: None,
+            signet_challenge: None,
         }
     }
 
@@ -55,7 +61,49 @@ impl InitialSync {
             spam_filter: SpamFilter::with_config(config.to_spam_filter_config()),
             sync_mode: config.sync_mode,
             verification_level: config.verification_level,
+            hashcover_activation_height: None,
+            signet_challenge: None,
         }
+    }
+
+    /// Override the Hashcover (BIP 360 P2MR + `OP_CHECKSHRINCS*`) activation height for
+    /// checkpoint-to-tip block validation.
+    pub fn with_hashcover_activation_height(mut self, height: Option<u64>) -> Self {
+        self.hashcover_activation_height = Some(height);
+        self
+    }
+
+    /// Override the BIP 325 signet challenge script for checkpoint-to-tip block validation.
+    pub fn with_signet_challenge(mut self, script: Option<Vec<u8>>) -> Self {
+        self.signet_challenge = script;
+        self
+    }
+
+    /// Copy consensus activation overrides (Hashcover height, signet challenge) from a
+    /// configured [`crate::BitcoinProtocolEngine`].
+    pub fn with_protocol_engine(mut self, protocol: &crate::BitcoinProtocolEngine) -> Self {
+        self.hashcover_activation_height = Some(protocol.hashcover_activation_height());
+        self.signet_challenge = protocol.get_network_params().signet_challenge.clone();
+        self
+    }
+
+    /// Build the block validation context used for checkpoint-to-tip replay.
+    pub fn block_validation_context(
+        &self,
+        recent_headers: Option<&[BlockHeader]>,
+        network_time: u64,
+        network: crate::types::Network,
+    ) -> crate::block::BlockValidationContext {
+        let mut ctx = crate::block::block_validation_context_for_connect_ibd(
+            recent_headers,
+            network_time,
+            network,
+        );
+        if let Some(override_height) = self.hashcover_activation_height {
+            ctx = ctx.with_hashcover_activation(override_height);
+        }
+        ctx.signet_challenge = self.signet_challenge.clone();
+        ctx
     }
 
     pub fn sync_mode(&self) -> SyncMode {
@@ -73,6 +121,8 @@ impl InitialSync {
             spam_filter,
             sync_mode: SyncMode::Hybrid,
             verification_level: VerificationLevel::Standard,
+            hashcover_activation_height: None,
+            signet_challenge: None,
         }
     }
 
@@ -82,6 +132,8 @@ impl InitialSync {
             spam_filter: SpamFilter::with_config(spam_filter_config),
             sync_mode: SyncMode::Hybrid,
             verification_level: VerificationLevel::Standard,
+            hashcover_activation_height: None,
+            signet_challenge: None,
         }
     }
 
@@ -276,11 +328,7 @@ impl InitialSync {
                 )));
             }
 
-            let context = crate::block::block_validation_context_for_connect_ibd(
-                recent_headers,
-                network_time,
-                network,
-            );
+            let context = self.block_validation_context(recent_headers, network_time, network);
             let (validation_result, new_utxo_set, _undo_log) = connect_block(
                 &full_block.block,
                 &full_block.witnesses,
@@ -729,5 +777,40 @@ impl SnapshotChecker {
             ));
         }
         Ok(hash_serialized)
+    }
+}
+
+#[cfg(all(test, feature = "utxo-commitments"))]
+mod initial_sync_context_tests {
+    use super::*;
+    use crate::activation::IsForkActive;
+    use crate::{BitcoinProtocolEngine, ProtocolVersion};
+
+    #[test]
+    fn initial_sync_context_propagates_hashcover_and_signet_challenge() {
+        let cfg = UtxoCommitmentsConfig::default();
+
+        // Without override: Regtest uses network default (height 1); Mainnet stays disabled.
+        let reg_default = InitialSync::from_config(cfg.clone(), crate::types::Network::Regtest);
+        let reg_ctx = reg_default.block_validation_context(None, 0, crate::types::Network::Regtest);
+        assert!(!reg_ctx.is_hashcover_active(0));
+        assert!(reg_ctx.is_hashcover_active(1));
+
+        let main_default = InitialSync::from_config(cfg.clone(), crate::types::Network::Mainnet);
+        let main_ctx =
+            main_default.block_validation_context(None, 0, crate::types::Network::Mainnet);
+        assert!(!main_ctx.is_hashcover_active(1_000_000));
+
+        // With protocol engine: copies both custom Hashcover activation and signet challenge.
+        let engine = BitcoinProtocolEngine::new(ProtocolVersion::Signet)
+            .unwrap()
+            .with_hashcover_activation_height(Some(321))
+            .with_signet_challenge(Some(vec![0x51, 0x52]));
+        let synced = InitialSync::from_config(cfg, crate::types::Network::Signet)
+            .with_protocol_engine(&engine);
+        let ctx = synced.block_validation_context(None, 0, crate::types::Network::Signet);
+        assert!(!ctx.is_hashcover_active(320));
+        assert!(ctx.is_hashcover_active(321));
+        assert_eq!(ctx.signet_challenge.as_deref(), Some(&[0x51, 0x52][..]));
     }
 }
