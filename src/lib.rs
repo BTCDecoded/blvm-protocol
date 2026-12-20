@@ -162,6 +162,12 @@ pub mod test_utils {
 
 /// Script opcodes (re-exported from consensus / primitives) for callers that should not name `blvm-consensus` directly.
 pub use blvm_consensus::opcodes;
+/// Taproot / P2MR script constants for callers that should not name `blvm-consensus` directly.
+pub use blvm_consensus::taproot::{
+    P2MR_SCRIPT_PREFIX, SIGHASH_ALL, SIGHASH_ANYONECANPAY, SIGHASH_DEFAULT, SIGHASH_NONE,
+    SIGHASH_SINGLE, TAPROOT_ANNEX_TAG, TAPROOT_CONTROL_PARITY, TAPROOT_KEY_VERSION_SCHNORR,
+    TAPROOT_LEAF_MASK, TAPROOT_LEAF_VERSION_TAPSCRIPT, TAPROOT_SCRIPT_PREFIX,
+};
 
 pub mod sigop {
     pub use blvm_consensus::sigop::*;
@@ -269,6 +275,8 @@ pub struct BitcoinProtocolEngine {
     network_params: NetworkParameters,
     config: ProtocolConfig,
     hashcover_activation_height: Option<u64>,
+    hashstone_activation_height: Option<u64>,
+    panic_activation_height: Option<u64>,
 }
 
 /// Bitcoin protocol versions
@@ -333,6 +341,10 @@ impl BitcoinProtocolEngine {
         let network_params = NetworkParameters::for_version(version)?;
         let hashcover_activation_height =
             blvm_consensus::activation::default_hashcover_activation(version.consensus_network());
+        let hashstone_activation_height =
+            blvm_consensus::activation::default_hashstone_activation(version.consensus_network());
+        let panic_activation_height =
+            blvm_consensus::activation::default_panic_activation(version.consensus_network());
 
         Ok(BitcoinProtocolEngine {
             consensus,
@@ -340,6 +352,8 @@ impl BitcoinProtocolEngine {
             network_params,
             config,
             hashcover_activation_height,
+            hashstone_activation_height,
+            panic_activation_height,
         })
     }
 
@@ -391,13 +405,39 @@ impl BitcoinProtocolEngine {
         self.hashcover_activation_height
     }
 
-    /// Apply Hashcover height, signet challenge, and SHRINCSnet Delving P2MR
-    /// activation onto a consensus connect context.
+    /// Override the Hashstone (Hashcover + P-521 tapscript) activation height.
+    /// `None` keeps Hashstone disabled on all networks.
+    pub fn with_hashstone_activation_height(mut self, height: Option<u64>) -> Self {
+        self.hashstone_activation_height = height;
+        self
+    }
+
+    /// Configured Hashstone activation height, if enabled (`None` = disabled).
+    pub fn hashstone_activation_height(&self) -> Option<u64> {
+        self.hashstone_activation_height
+    }
+
+    /// Override the PANIC (BIP360 + CHECKSIGMUX + SHRINCS flag `0x03`) activation height.
+    /// `None` keeps PANIC disabled on all networks.
+    pub fn with_panic_activation_height(mut self, height: Option<u64>) -> Self {
+        self.panic_activation_height = height;
+        self
+    }
+
+    /// Configured PANIC activation height, if enabled (`None` = disabled).
+    pub fn panic_activation_height(&self) -> Option<u64> {
+        self.panic_activation_height
+    }
+
+    /// Apply Hashcover height, Hashstone height, signet challenge, and SHRINCSnet
+    /// Delving P2MR activation onto a consensus connect context.
     pub(crate) fn apply_engine_activation_overrides(
         &self,
         mut ctx: block::BlockValidationContext,
     ) -> block::BlockValidationContext {
         ctx = ctx.with_hashcover_activation(self.hashcover_activation_height);
+        ctx = ctx.with_hashstone_activation(self.hashstone_activation_height);
+        ctx = ctx.with_panic_activation(self.panic_activation_height);
         ctx = self.apply_shrincsnet_delving(ctx);
         ctx.signet_challenge = self.network_params.signet_challenge.clone();
         ctx
@@ -655,10 +695,30 @@ impl BitcoinProtocolEngine {
 
     /// Check if a feature is active at a specific block height and timestamp
     pub fn is_feature_active(&self, feature: &str, height: u64, timestamp: u64) -> bool {
-        if feature == "hashcover" || feature == "p2mr" {
+        if feature == "hashcover" {
             return self
                 .hashcover_activation_height
+                .is_some_and(|h| height >= h)
+                || self
+                    .hashstone_activation_height
+                    .is_some_and(|h| height >= h);
+        }
+        if feature == "p2mr" {
+            return self
+                .hashcover_activation_height
+                .is_some_and(|h| height >= h)
+                || self
+                    .hashstone_activation_height
+                    .is_some_and(|h| height >= h)
+                || self.panic_activation_height.is_some_and(|h| height >= h);
+        }
+        if feature == "hashstone" || feature == "p521" {
+            return self
+                .hashstone_activation_height
                 .is_some_and(|h| height >= h);
+        }
+        if feature == "panic" || feature == "csmux" {
+            return self.panic_activation_height.is_some_and(|h| height >= h);
         }
         let registry = features::FeatureRegistry::for_protocol(self.protocol_version);
         registry.is_feature_active(feature, height, timestamp)

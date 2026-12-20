@@ -83,6 +83,10 @@ utxo-commitments = ["sparse-merkle-tree", "dep:rand", "dep:tokio", "dep:futures"
 ctv = ["blvm-consensus/ctv"]
 # Hashcover (BIP 360 P2MR + OP_CHECKSHRINCS*) - passed through from blvm-consensus
 hashcover = ["blvm-consensus/hashcover"]
+# Hashstone (Hashcover + P-521 tapscript CHECKSIG) - passed through from blvm-consensus
+hashstone = ["blvm-consensus/hashstone"]
+# PANIC (CHECKSIGMUX leaf 0xc2 + SHRINCS flag 0x03) - passed through from blvm-consensus
+panic = ["blvm-consensus/panic"]
 # Delving Bitcoin P2MR (0xc2 PQC, 0xc4 ECC / P-521, Tripwire) - passed through from blvm-consensus
 p2mr-delving = ["blvm-consensus/p2mr-delving"]
 # IBD/PERF profiling - passed through from blvm-consensus (profile_log, BATCH, etc.)

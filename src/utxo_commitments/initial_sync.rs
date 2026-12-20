@@ -33,6 +33,10 @@ pub struct InitialSync {
     verification_level: VerificationLevel,
     /// Optional Hashcover activation override (`None` = use network default, `Some(h)` = override).
     hashcover_activation_height: Option<Option<u64>>,
+    /// Optional Hashstone activation override (`None` = use network default, `Some(h)` = override).
+    hashstone_activation_height: Option<Option<u64>>,
+    /// Optional PANIC activation override (`None` = use network default, `Some(h)` = override).
+    panic_activation_height: Option<Option<u64>>,
     /// Optional BIP 325 signet challenge script override.
     signet_challenge: Option<Vec<u8>>,
 }
@@ -46,6 +50,8 @@ impl InitialSync {
             sync_mode: SyncMode::Hybrid,
             verification_level: VerificationLevel::Standard,
             hashcover_activation_height: None,
+            hashstone_activation_height: None,
+            panic_activation_height: None,
             signet_challenge: None,
         }
     }
@@ -62,6 +68,8 @@ impl InitialSync {
             sync_mode: config.sync_mode,
             verification_level: config.verification_level,
             hashcover_activation_height: None,
+            hashstone_activation_height: None,
+            panic_activation_height: None,
             signet_challenge: None,
         }
     }
@@ -70,6 +78,20 @@ impl InitialSync {
     /// checkpoint-to-tip block validation.
     pub fn with_hashcover_activation_height(mut self, height: Option<u64>) -> Self {
         self.hashcover_activation_height = Some(height);
+        self
+    }
+
+    /// Override the Hashstone (Hashcover + P-521 tapscript) activation height for
+    /// checkpoint-to-tip block validation.
+    pub fn with_hashstone_activation_height(mut self, height: Option<u64>) -> Self {
+        self.hashstone_activation_height = Some(height);
+        self
+    }
+
+    /// Override the PANIC (BIP360 + CHECKSIGMUX + SHRINCS flag `0x03`) activation height for
+    /// checkpoint-to-tip block validation.
+    pub fn with_panic_activation_height(mut self, height: Option<u64>) -> Self {
+        self.panic_activation_height = Some(height);
         self
     }
 
@@ -83,6 +105,8 @@ impl InitialSync {
     /// configured [`crate::BitcoinProtocolEngine`].
     pub fn with_protocol_engine(mut self, protocol: &crate::BitcoinProtocolEngine) -> Self {
         self.hashcover_activation_height = Some(protocol.hashcover_activation_height());
+        self.hashstone_activation_height = Some(protocol.hashstone_activation_height());
+        self.panic_activation_height = Some(protocol.panic_activation_height());
         self.signet_challenge = protocol.get_network_params().signet_challenge.clone();
         self
     }
@@ -101,6 +125,12 @@ impl InitialSync {
         );
         if let Some(override_height) = self.hashcover_activation_height {
             ctx = ctx.with_hashcover_activation(override_height);
+        }
+        if let Some(override_height) = self.hashstone_activation_height {
+            ctx = ctx.with_hashstone_activation(override_height);
+        }
+        if let Some(override_height) = self.panic_activation_height {
+            ctx = ctx.with_panic_activation(override_height);
         }
         ctx.signet_challenge = self.signet_challenge.clone();
         #[cfg(feature = "p2mr-delving")]
@@ -128,6 +158,8 @@ impl InitialSync {
             sync_mode: SyncMode::Hybrid,
             verification_level: VerificationLevel::Standard,
             hashcover_activation_height: None,
+            hashstone_activation_height: None,
+            panic_activation_height: None,
             signet_challenge: None,
         }
     }
@@ -139,6 +171,8 @@ impl InitialSync {
             sync_mode: SyncMode::Hybrid,
             verification_level: VerificationLevel::Standard,
             hashcover_activation_height: None,
+            hashstone_activation_height: None,
+            panic_activation_height: None,
             signet_challenge: None,
         }
     }
@@ -818,6 +852,47 @@ mod initial_sync_context_tests {
         assert!(!ctx.is_hashcover_active(320));
         assert!(ctx.is_hashcover_active(321));
         assert_eq!(ctx.signet_challenge.as_deref(), Some(&[0x51, 0x52][..]));
+    }
+
+    #[test]
+    fn initial_sync_context_propagates_hashstone_activation() {
+        let cfg = UtxoCommitmentsConfig::default();
+        let default_sync = InitialSync::from_config(cfg.clone(), crate::types::Network::Regtest);
+        let default_ctx =
+            default_sync.block_validation_context(None, 0, crate::types::Network::Regtest);
+        assert!(!default_ctx.is_hashstone_active(1));
+        assert!(!default_ctx.is_hashstone_active(1_000_000));
+
+        let engine = BitcoinProtocolEngine::new(ProtocolVersion::Regtest)
+            .unwrap()
+            .with_hashstone_activation_height(Some(250));
+        let synced = InitialSync::from_config(cfg, crate::types::Network::Regtest)
+            .with_protocol_engine(&engine);
+        let ctx = synced.block_validation_context(None, 0, crate::types::Network::Regtest);
+        assert!(!ctx.is_hashstone_active(249));
+        assert!(ctx.is_hashstone_active(250));
+        assert!(ctx.is_hashcover_active(250));
+    }
+
+    #[test]
+    fn initial_sync_context_propagates_panic_activation() {
+        let cfg = UtxoCommitmentsConfig::default();
+        let default_sync = InitialSync::from_config(cfg.clone(), crate::types::Network::Regtest);
+        let default_ctx =
+            default_sync.block_validation_context(None, 0, crate::types::Network::Regtest);
+        assert!(!default_ctx.is_panic_active(1));
+        assert!(!default_ctx.is_panic_active(1_000_000));
+
+        let engine = BitcoinProtocolEngine::new(ProtocolVersion::Regtest)
+            .unwrap()
+            .with_hashcover_activation_height(None)
+            .with_panic_activation_height(Some(250));
+        let synced = InitialSync::from_config(cfg, crate::types::Network::Regtest)
+            .with_protocol_engine(&engine);
+        let ctx = synced.block_validation_context(None, 0, crate::types::Network::Regtest);
+        assert!(!ctx.is_panic_active(249));
+        assert!(ctx.is_panic_active(250));
+        assert!(!ctx.is_hashcover_active(250));
     }
 
     #[cfg(feature = "p2mr-delving")]
