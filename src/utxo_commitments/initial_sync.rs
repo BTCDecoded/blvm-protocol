@@ -103,6 +103,12 @@ impl InitialSync {
             ctx = ctx.with_hashcover_activation(override_height);
         }
         ctx.signet_challenge = self.signet_challenge.clone();
+        #[cfg(feature = "p2mr-delving")]
+        if self.signet_challenge.as_deref() == Some(crate::shrincsnet::CHALLENGE.as_slice()) {
+            ctx = ctx.with_p2mr_delving_activation(Some(
+                crate::shrincsnet::DELVING_P2MR_ACTIVATION_HEIGHT,
+            ));
+        }
         ctx
     }
 
@@ -812,5 +818,19 @@ mod initial_sync_context_tests {
         assert!(!ctx.is_hashcover_active(320));
         assert!(ctx.is_hashcover_active(321));
         assert_eq!(ctx.signet_challenge.as_deref(), Some(&[0x51, 0x52][..]));
+    }
+
+    #[cfg(feature = "p2mr-delving")]
+    #[test]
+    fn initial_sync_context_activates_shrincsnet_delving_p2mr() {
+        let cfg = UtxoCommitmentsConfig::default();
+        let engine = BitcoinProtocolEngine::new(ProtocolVersion::Signet)
+            .unwrap()
+            .with_signet_challenge(Some(crate::shrincsnet::CHALLENGE.to_vec()));
+        let synced = InitialSync::from_config(cfg, crate::types::Network::Signet)
+            .with_protocol_engine(&engine);
+        let ctx = synced.block_validation_context(None, 0, crate::types::Network::Signet);
+        assert!(!ctx.is_p2mr_delving_active(0));
+        assert!(ctx.is_p2mr_delving_active(1));
     }
 }

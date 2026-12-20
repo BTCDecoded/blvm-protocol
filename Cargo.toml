@@ -81,6 +81,10 @@ production = ["blvm-consensus/production", "dep:smallvec", "dep:lru", "dep:rayon
 utxo-commitments = ["sparse-merkle-tree", "dep:rand", "dep:tokio", "dep:futures"]
 # CTV (BIP119 CheckTemplateVerify) - passed through from blvm-consensus
 ctv = ["blvm-consensus/ctv"]
+# Hashcover (BIP 360 P2MR + OP_CHECKSHRINCS*) - passed through from blvm-consensus
+hashcover = ["blvm-consensus/hashcover"]
+# Delving Bitcoin P2MR (0xc2 PQC, 0xc4 ECC / P-521, Tripwire) - passed through from blvm-consensus
+p2mr-delving = ["blvm-consensus/p2mr-delving"]
 # IBD/PERF profiling - passed through from blvm-consensus (profile_log, BATCH, etc.)
 profile = ["blvm-consensus/profile"]
 # Benchmarking hooks on consensus (assume-valid height, cache clears, etc.) — for benches via facade.
