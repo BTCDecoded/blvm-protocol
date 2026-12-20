@@ -243,6 +243,7 @@ pub mod economic;
 pub mod features;
 pub mod genesis;
 pub mod network_params;
+pub mod shrincsnet;
 pub mod validation;
 pub mod variants;
 
@@ -363,7 +364,17 @@ impl BitcoinProtocolEngine {
     }
 
     /// Override the BIP325 signet challenge script (custom signet networks).
+    ///
+    /// On signet, a challenge replaces the message start with the BIP 325 value
+    /// for that script. Default signet (`None`) restores the public-signet magic.
+    /// Mainnet, testnet, testnet4, and regtest ignore the script for magic.
     pub fn with_signet_challenge(mut self, script: Option<Vec<u8>>) -> Self {
+        if self.protocol_version == ProtocolVersion::Signet {
+            self.network_params.magic_bytes = match script.as_deref() {
+                Some(script) => shrincsnet::message_start(script),
+                None => [0x0a, 0x03, 0xcf, 0x40],
+            };
+        }
         self.network_params.signet_challenge = script;
         self
     }
@@ -380,6 +391,33 @@ impl BitcoinProtocolEngine {
         self.hashcover_activation_height
     }
 
+    /// Apply Hashcover height, signet challenge, and SHRINCSnet Delving P2MR
+    /// activation onto a consensus connect context.
+    pub(crate) fn apply_engine_activation_overrides(
+        &self,
+        mut ctx: block::BlockValidationContext,
+    ) -> block::BlockValidationContext {
+        ctx = ctx.with_hashcover_activation(self.hashcover_activation_height);
+        ctx = self.apply_shrincsnet_delving(ctx);
+        ctx.signet_challenge = self.network_params.signet_challenge.clone();
+        ctx
+    }
+
+    fn apply_shrincsnet_delving(
+        &self,
+        ctx: block::BlockValidationContext,
+    ) -> block::BlockValidationContext {
+        #[cfg(feature = "p2mr-delving")]
+        if self.network_params.signet_challenge.as_deref() == Some(shrincsnet::CHALLENGE.as_slice())
+        {
+            return ctx
+                .with_p2mr_delving_activation(Some(shrincsnet::DELVING_P2MR_ACTIVATION_HEIGHT));
+        }
+        #[cfg(not(feature = "p2mr-delving"))]
+        let _ = self;
+        ctx
+    }
+
     /// Build consensus [`BlockValidationContext`] including signet challenge and
     /// configured consensus activation overrides (such as Hashcover).
     pub fn connect_block_validation_context<H: AsRef<BlockHeader>>(
@@ -387,14 +425,12 @@ impl BitcoinProtocolEngine {
         recent_headers: Option<&[H]>,
         network_time: u64,
     ) -> block::BlockValidationContext {
-        let mut ctx = block::block_validation_context_for_connect_ibd(
+        let ctx = block::block_validation_context_for_connect_ibd(
             recent_headers,
             network_time,
             self.protocol_version.consensus_network(),
-        )
-        .with_hashcover_activation(self.hashcover_activation_height);
-        ctx.signet_challenge = self.network_params.signet_challenge.clone();
-        ctx
+        );
+        self.apply_engine_activation_overrides(ctx)
     }
 
     /// Validate a block using this protocol's rules.
@@ -568,19 +604,19 @@ impl BitcoinProtocolEngine {
             crate::time::current_timestamp()
         };
         let mut consensus_ctx = if context.median_time_past > 0 {
-            block::BlockValidationContext::from_time_context_and_network(
-                Some(blvm_consensus::types::TimeContext {
-                    network_time,
-                    median_time_past: context.median_time_past,
-                }),
-                self.protocol_version.consensus_network(),
-                None,
+            self.apply_engine_activation_overrides(
+                block::BlockValidationContext::from_time_context_and_network(
+                    Some(blvm_consensus::types::TimeContext {
+                        network_time,
+                        median_time_past: context.median_time_past,
+                    }),
+                    self.protocol_version.consensus_network(),
+                    None,
+                ),
             )
-            .with_hashcover_activation(self.hashcover_activation_height)
         } else {
             self.connect_block_validation_context(recent_headers, network_time)
         };
-        consensus_ctx.signet_challenge = self.network_params.signet_challenge.clone();
         consensus_ctx.difficulty_ancestor = difficulty_ancestor;
         let (result, new_utxo_set, _undo_log) = blvm_consensus::block::connect_block(
             block,

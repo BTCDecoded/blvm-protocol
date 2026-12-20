@@ -152,6 +152,17 @@ jobs:
           RUST_BACKTRACE: full
         run: cargo test --lib --tests --features utxo-commitments,bip324,production -- --test-threads=1 --nocapture
 
+      - name: Compile tests with hashcover and p2mr-delving (no-run)
+        env:
+          CARGO_BUILD_JOBS: '1'
+        run: cargo test --lib --tests --features hashcover,p2mr-delving,utxo-commitments --no-run
+
+      - name: Run tests with hashcover and p2mr-delving
+        env:
+          CARGO_BUILD_JOBS: '1'
+          RUST_BACKTRACE: full
+        run: cargo test --lib --tests --features hashcover,p2mr-delving,utxo-commitments -- --test-threads=1 --nocapture
+
       - name: Save Cargo cache
         if: always()
         uses: BTCDecoded/rust-ci/runner-cargo-cache@main
