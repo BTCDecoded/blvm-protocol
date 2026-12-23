@@ -321,21 +321,21 @@ impl Payment {
     pub fn validate_refund_addresses(
         &self,
         authorized_refunds: &[SignedRefundAddress],
+        merchant_pubkey: &[u8],
     ) -> Result<(), Bip70Error> {
         if let Some(ref refund_to) = self.refund_to {
             for refund_addr in refund_to {
-                // Check if refund address is in authorized list
-                let is_authorized = authorized_refunds.iter().any(|auth| {
+                let matched = authorized_refunds.iter().find(|auth| {
                     auth.address.script == refund_addr.script
                         && auth.address.amount == refund_addr.amount
                 });
-
-                if !is_authorized {
+                let Some(auth) = matched else {
                     return Err(Bip70Error::InvalidPayment(format!(
                         "Refund address not authorized: {:?}",
                         refund_addr.script
                     )));
-                }
+                };
+                PaymentProtocolServer::verify_refund_address(auth, merchant_pubkey)?;
             }
         }
         Ok(())
@@ -434,7 +434,6 @@ impl PaymentProtocolClient {
                 return payment_ack.verify_signature(merchant_pubkey);
             }
         }
-        // Legacy: external signature
         if !merchant_signature.is_empty() {
             let mut ack = payment_ack.clone();
             ack.signature = None;
@@ -442,8 +441,11 @@ impl PaymentProtocolClient {
                 .map_err(|e| Bip70Error::SerializationError(e.to_string()))?;
             let hash: [u8; 32] = Sha256::digest(&serialized).into();
             verify_sig(merchant_signature, merchant_pubkey, &hash)?;
+            return Ok(());
         }
-        Ok(())
+        Err(Bip70Error::SignatureError(
+            "PaymentACK signature missing".to_string(),
+        ))
     }
 }
 
@@ -478,7 +480,11 @@ impl PaymentProtocolServer {
     ) -> Result<PaymentACK, Bip70Error> {
         payment.validate()?;
         if let Some(ref authorized_refunds) = original_request.authorized_refund_addresses {
-            payment.validate_refund_addresses(authorized_refunds)?;
+            let pubkey = original_request
+                .merchant_pubkey
+                .as_deref()
+                .ok_or_else(|| Bip70Error::SignatureError("No merchant public key".to_string()))?;
+            payment.validate_refund_addresses(authorized_refunds, pubkey)?;
         }
         if let Some(ref pm_data) = payment.merchant_data {
             if let Some(ref req_data) = original_request.payment_details.merchant_data {
@@ -510,43 +516,44 @@ impl PaymentProtocolServer {
         payment: &Payment,
         original_request: &PaymentRequest,
     ) -> Result<(), Bip70Error> {
-        use crate::Transaction;
-
-        // Deserialize all transactions
         let mut all_outputs = Vec::new();
         for tx_bytes in &payment.transactions {
-            let tx: Transaction = bincode::deserialize(tx_bytes)
+            let (tx, _) = crate::wire::deserialize_tx_with_witness(tx_bytes)
                 .map_err(|e| Bip70Error::SerializationError(format!("Invalid transaction: {e}")))?;
 
-            // Collect all outputs from this transaction
             for output in &tx.outputs {
+                if output.value < 0 {
+                    return Err(Bip70Error::ValidationError(
+                        "Payment output value is negative".to_string(),
+                    ));
+                }
                 all_outputs.push(PaymentOutput {
                     script: output.script_pubkey.clone(),
-                    amount: Some(output.value as u64), // Convert i64 to u64
+                    amount: Some(output.value as u64),
                 });
             }
         }
 
-        // Check that all requested outputs are present
-        // Note: Payment may include additional outputs (change, refunds), but must include all requested
+        let mut used = vec![false; all_outputs.len()];
         for requested_output in &original_request.payment_details.outputs {
-            let found = all_outputs.iter().any(|output| {
-                output.script == requested_output.script
+            let found = all_outputs.iter().enumerate().find(|(i, output)| {
+                !used[*i]
+                    && output.script == requested_output.script
                     && match (output.amount, requested_output.amount) {
-                        (Some(amt), Some(req_amt)) => amt >= req_amt, // Allow overpayment
-                        (Some(_), None) => true,                      // Requested "all available"
-                        (None, Some(_)) => false, // Output has no amount but request requires one
-                        (None, None) => true,     // Both "all available"
+                        (Some(amt), Some(req_amt)) => amt == req_amt,
+                        (Some(_), None) => true,
+                        (None, Some(_)) => false,
+                        (None, None) => true,
                     }
             });
-
-            if !found {
+            let Some((idx, _)) = found else {
                 return Err(Bip70Error::ValidationError(format!(
                     "Payment missing required output: script={}, amount={:?}",
                     hex::encode(&requested_output.script),
                     requested_output.amount
                 )));
-            }
+            };
+            used[idx] = true;
         }
 
         Ok(())

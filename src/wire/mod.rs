@@ -83,9 +83,13 @@ pub fn serialize_message(message: &NetworkMessage, magic_bytes: [u8; 4]) -> Resu
     message_bytes.extend_from_slice(&magic_bytes);
 
     // Command (12 bytes, null-padded)
+    if command.len() > 12 {
+        return Err(ProtocolError::Consensus(ConsensusError::Serialization(
+            Cow::Owned("P2P command longer than 12 bytes".to_string()),
+        )));
+    }
     let mut command_bytes = [0u8; 12];
-    let cmd_len = command.len().min(12);
-    command_bytes[..cmd_len].copy_from_slice(&command.as_bytes()[..cmd_len]);
+    command_bytes[..command.len()].copy_from_slice(command.as_bytes());
     message_bytes.extend_from_slice(&command_bytes);
 
     // Payload length (little-endian u32)
@@ -496,30 +500,25 @@ pub fn deserialize_addr(data: &[u8]) -> Result<crate::network::AddrMessage> {
 }
 
 /// Serialize AddrV2Message to Bitcoin wire format (BIP155)
-/// Format: CompactSize(count) + [time(4) + services(8) + address_type(1) + address(var) + port(2)]*
+/// Format: CompactSize(count) + [time(4) + services(CompactSize) + networkID(1) + addr(vector) + port(2)]*
 pub fn serialize_addrv2(addrv2: &crate::network::AddrV2Message) -> Result<Vec<u8>> {
     use crate::varint::write_varint;
 
     let mut buf = Vec::new();
 
-    // CompactSize: number of addresses
     write_varint(&mut buf, addrv2.addresses.len() as u64)?;
 
-    // Serialize each address
     for addr in &addrv2.addresses {
-        // time: u32 (4 bytes, little-endian)
+        if addr.address.len() > 512 {
+            return Err(ProtocolError::Consensus(ConsensusError::Serialization(
+                Cow::Owned("addrv2 address longer than 512 bytes".to_string()),
+            )));
+        }
         buf.extend_from_slice(&addr.time.to_le_bytes());
-
-        // services: u64 (8 bytes, little-endian)
-        buf.extend_from_slice(&addr.services.to_le_bytes());
-
-        // address_type: u8 (1 byte)
+        write_varint(&mut buf, addr.services)?;
         buf.push(addr.address_type as u8);
-
-        // address: variable length based on type
+        write_varint(&mut buf, addr.address.len() as u64)?;
         buf.extend_from_slice(&addr.address);
-
-        // port: u16 (2 bytes, big-endian)
         buf.extend_from_slice(&addr.port.to_be_bytes());
     }
 
@@ -554,14 +553,8 @@ pub fn deserialize_addrv2(data: &[u8]) -> Result<crate::network::AddrV2Message> 
         })?;
         let time = u32::from_le_bytes(time_bytes);
 
-        // services: u64 (8 bytes, little-endian)
-        let mut services_bytes = [0u8; 8];
-        cursor.read_exact(&mut services_bytes).map_err(|e| {
-            ProtocolError::Consensus(ConsensusError::Serialization(Cow::Owned(format!(
-                "Failed to read services: {e}"
-            ))))
-        })?;
-        let services = u64::from_le_bytes(services_bytes);
+        // services: CompactSize (BIP155)
+        let services = read_varint(&mut cursor)?;
 
         // address_type: u8 (1 byte)
         let mut addr_type_byte = [0u8; 1];
@@ -578,8 +571,20 @@ pub fn deserialize_addrv2(data: &[u8]) -> Result<crate::network::AddrV2Message> 
                 ))))
             })?;
 
-        // address: variable length based on type
-        let addr_len = address_type.address_length();
+        // address: CompactSize length + bytes, max 512 (BIP155)
+        let addr_len = read_varint(&mut cursor)? as usize;
+        if addr_len > 512 {
+            return Err(ProtocolError::Consensus(ConsensusError::Serialization(
+                Cow::Owned("addrv2 address longer than 512 bytes".to_string()),
+            )));
+        }
+        if addr_len != address_type.address_length() {
+            return Err(ProtocolError::Consensus(ConsensusError::Serialization(
+                Cow::Owned(format!(
+                    "addrv2 address length {addr_len} does not match network id"
+                )),
+            )));
+        }
         let mut address = vec![0u8; addr_len];
         cursor.read_exact(&mut address).map_err(|e| {
             ProtocolError::Consensus(ConsensusError::Serialization(Cow::Owned(format!(
@@ -1185,19 +1190,19 @@ pub fn deserialize_notfound(data: &[u8]) -> Result<crate::network::NotFoundMessa
     Ok(crate::network::NotFoundMessage { inventory })
 }
 
-/// Serialize RejectMessage per BIP61: message(12) + ccode(1) + reason(var) + data(32 optional)
+/// Serialize RejectMessage per BIP61: var_str message + code + var_str reason + optional 32-byte hash.
 pub fn serialize_reject(r: &crate::network::RejectMessage) -> Result<Vec<u8>> {
     use crate::varint::write_varint;
 
-    let mut buf = Vec::with_capacity(12 + 1 + 9 + r.reason.len() + 32);
+    let mut buf = Vec::with_capacity(1 + r.message.len() + 1 + 9 + r.reason.len() + 32);
     let msg_bytes = r.message.as_bytes();
     if msg_bytes.len() > 12 {
         return Err(ProtocolError::Consensus(ConsensusError::Serialization(
             Cow::Owned("Reject message field too long".to_string()),
         )));
     }
+    write_varint(&mut buf, msg_bytes.len() as u64)?;
     buf.extend_from_slice(msg_bytes);
-    buf.extend_from_slice(&[0u8; 12][msg_bytes.len()..]);
 
     buf.push(r.code);
 
@@ -1212,18 +1217,24 @@ pub fn serialize_reject(r: &crate::network::RejectMessage) -> Result<Vec<u8>> {
 pub fn deserialize_reject(data: &[u8]) -> Result<crate::network::RejectMessage> {
     use crate::varint::read_varint;
 
-    if data.len() < 13 {
+    let mut cursor = std::io::Cursor::new(data);
+    let msg_len = read_varint(&mut cursor)? as usize;
+    if msg_len > 12 {
+        return Err(ProtocolError::Consensus(ConsensusError::Serialization(
+            Cow::Owned("Reject message field too long".to_string()),
+        )));
+    }
+    let msg_start = cursor.position() as usize;
+    if data.len() < msg_start + msg_len + 1 {
         return Err(ProtocolError::Consensus(ConsensusError::Serialization(
             Cow::Owned("Reject message too short".to_string()),
         )));
     }
-    let message = String::from_utf8_lossy(&data[0..12])
-        .trim_end_matches('\0')
-        .to_string();
-    let code = data[12];
-    let mut cursor = std::io::Cursor::new(&data[13..]);
+    let message = String::from_utf8_lossy(&data[msg_start..msg_start + msg_len]).to_string();
+    let code = data[msg_start + msg_len];
+    let mut cursor = std::io::Cursor::new(&data[msg_start + msg_len + 1..]);
     let reason_len_u64 = read_varint(&mut cursor)?;
-    let pos: usize = 13_usize.saturating_add(cursor.position() as usize);
+    let pos: usize = (msg_start + msg_len + 1).saturating_add(cursor.position() as usize);
     if reason_len_u64 > (data.len() as u64).saturating_sub(pos as u64) {
         return Err(ProtocolError::Consensus(ConsensusError::Serialization(
             Cow::Owned("Reject reason truncated".to_string()),
@@ -1600,7 +1611,7 @@ fn serialize_utxoset(us: &crate::commons::UTXOSetMessage) -> Result<Vec<u8>> {
 }
 #[cfg(feature = "utxo-commitments")]
 fn deserialize_utxoset(data: &[u8]) -> Result<crate::commons::UTXOSetMessage> {
-    bincode::deserialize(data).map_err(|e| {
+    crate::bincode_limit::deserialize(data).map_err(|e| {
         ProtocolError::Consensus(ConsensusError::Serialization(Cow::Owned(e.to_string())))
     })
 }
@@ -1613,7 +1624,7 @@ fn serialize_getfilteredblock(gfb: &crate::commons::GetFilteredBlockMessage) -> 
 }
 #[cfg(feature = "utxo-commitments")]
 fn deserialize_getfilteredblock(data: &[u8]) -> Result<crate::commons::GetFilteredBlockMessage> {
-    bincode::deserialize(data).map_err(|e| {
+    crate::bincode_limit::deserialize(data).map_err(|e| {
         ProtocolError::Consensus(ConsensusError::Serialization(Cow::Owned(e.to_string())))
     })
 }
@@ -1626,7 +1637,7 @@ fn serialize_filteredblock(fb: &crate::commons::FilteredBlockMessage) -> Result<
 }
 #[cfg(feature = "utxo-commitments")]
 fn deserialize_filteredblock(data: &[u8]) -> Result<crate::commons::FilteredBlockMessage> {
-    bincode::deserialize(data).map_err(|e| {
+    crate::bincode_limit::deserialize(data).map_err(|e| {
         ProtocolError::Consensus(ConsensusError::Serialization(Cow::Owned(e.to_string())))
     })
 }
@@ -1637,7 +1648,7 @@ fn serialize_getbanlist(gbl: &crate::commons::GetBanListMessage) -> Result<Vec<u
     })
 }
 fn deserialize_getbanlist(data: &[u8]) -> Result<crate::commons::GetBanListMessage> {
-    bincode::deserialize(data).map_err(|e| {
+    crate::bincode_limit::deserialize(data).map_err(|e| {
         ProtocolError::Consensus(ConsensusError::Serialization(Cow::Owned(e.to_string())))
     })
 }
@@ -1648,7 +1659,7 @@ fn serialize_banlist(bl: &crate::commons::BanListMessage) -> Result<Vec<u8>> {
     })
 }
 fn deserialize_banlist(data: &[u8]) -> Result<crate::commons::BanListMessage> {
-    bincode::deserialize(data).map_err(|e| {
+    crate::bincode_limit::deserialize(data).map_err(|e| {
         ProtocolError::Consensus(ConsensusError::Serialization(Cow::Owned(e.to_string())))
     })
 }

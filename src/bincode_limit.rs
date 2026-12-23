@@ -1,0 +1,24 @@
+//! Bounded bincode decode for P2P payloads.
+//!
+//! A length prefix inside the payload must not allocate past the bytes that remain.
+
+use crate::p2p_framing::MAX_PROTOCOL_PAYLOAD;
+use anyhow::{Result, anyhow};
+use bincode::Options;
+use serde::de::DeserializeOwned;
+
+/// Deserialize `T` from a P2P payload. The payload and every allocation stay
+/// within [`MAX_PROTOCOL_PAYLOAD`].
+pub fn deserialize<T: DeserializeOwned>(data: &[u8]) -> Result<T> {
+    if data.len() > MAX_PROTOCOL_PAYLOAD {
+        return Err(anyhow!(
+            "bincode payload {} exceeds {MAX_PROTOCOL_PAYLOAD} bytes",
+            data.len()
+        ));
+    }
+    bincode::DefaultOptions::new()
+        .with_limit(data.len() as u64)
+        .reject_trailing_bytes()
+        .deserialize(data)
+        .map_err(|e| anyhow!("bincode deserialize failed: {e}"))
+}

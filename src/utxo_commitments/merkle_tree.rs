@@ -595,15 +595,16 @@ impl UtxoMerkleTree {
 
     /// Static helper: Serialize UTXO to bytes
     ///
-    /// Serialization format: value (8 bytes) + height (8 bytes) + is_coinbase (1 byte) + script_len (1 byte) + script_pubkey (variable)
+    /// Serialization format: value (8) + height (8) + is_coinbase (1) + CompactSize(script_len) + script_pubkey
     ///
     /// This is used by both instance methods and the static verify function.
     fn serialize_utxo_static(utxo: &UTXO) -> UtxoCommitmentResult<Vec<u8>> {
-        let mut bytes = Vec::with_capacity(17 + utxo.script_pubkey.len());
+        let mut bytes = Vec::with_capacity(22 + utxo.script_pubkey.len());
         bytes.extend_from_slice(&utxo.value.to_be_bytes());
         bytes.extend_from_slice(&utxo.height.to_be_bytes());
         bytes.push(if utxo.is_coinbase { 1 } else { 0 });
-        bytes.push(utxo.script_pubkey.len() as u8);
+        crate::varint::write_varint(&mut bytes, utxo.script_pubkey.len() as u64)
+            .map_err(|e| UtxoCommitmentError::InvalidUtxo(format!("script length: {e}")))?;
         bytes.extend_from_slice(utxo.script_pubkey.as_ref());
         Ok(bytes)
     }
@@ -634,8 +635,11 @@ impl UtxoMerkleTree {
         let is_coinbase = data[offset] != 0;
         offset += 1;
 
-        let script_len = data[offset] as usize;
-        offset += 1;
+        let mut cursor = std::io::Cursor::new(&data[offset..]);
+        let script_len = crate::varint::read_varint(&mut cursor)
+            .map_err(|e| UtxoCommitmentError::InvalidUtxo(format!("script length: {e}")))?
+            as usize;
+        offset += cursor.position() as usize;
 
         if data.len() < offset + script_len {
             return Err(UtxoCommitmentError::InvalidUtxo(
