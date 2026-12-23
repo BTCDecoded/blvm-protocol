@@ -865,13 +865,14 @@ mod initial_sync_context_tests {
 
         let engine = BitcoinProtocolEngine::new(ProtocolVersion::Regtest)
             .unwrap()
+            .with_hashcover_activation_height(None)
             .with_hashstone_activation_height(Some(250));
         let synced = InitialSync::from_config(cfg, crate::types::Network::Regtest)
             .with_protocol_engine(&engine);
         let ctx = synced.block_validation_context(None, 0, crate::types::Network::Regtest);
         assert!(!ctx.is_hashstone_active(249));
         assert!(ctx.is_hashstone_active(250));
-        assert!(ctx.is_hashcover_active(250));
+        assert!(!ctx.is_hashcover_active(250));
     }
 
     #[test]
