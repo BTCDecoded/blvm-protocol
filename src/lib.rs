@@ -698,10 +698,7 @@ impl BitcoinProtocolEngine {
         if feature == "hashcover" {
             return self
                 .hashcover_activation_height
-                .is_some_and(|h| height >= h)
-                || self
-                    .hashstone_activation_height
-                    .is_some_and(|h| height >= h);
+                .is_some_and(|h| height >= h);
         }
         if feature == "p2mr" {
             return self
