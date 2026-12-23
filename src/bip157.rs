@@ -163,6 +163,190 @@ pub struct Cfcheckpt {
 /// BIP157 service flag bit
 pub const NODE_COMPACT_FILTERS: u64 = 1 << 6;
 
+fn wire_err(msg: impl Into<String>) -> crate::ProtocolError {
+    crate::ProtocolError::Consensus(crate::ConsensusError::Serialization(msg.into().into()))
+}
+
+fn read_hash(data: &[u8], offset: &mut usize) -> crate::Result<Hash> {
+    if data.len() < *offset + 32 {
+        return Err(wire_err("BIP157 hash truncated"));
+    }
+    let mut hash = [0u8; 32];
+    hash.copy_from_slice(&data[*offset..*offset + 32]);
+    *offset += 32;
+    Ok(hash)
+}
+
+fn read_u32(data: &[u8], offset: &mut usize) -> crate::Result<u32> {
+    if data.len() < *offset + 4 {
+        return Err(wire_err("BIP157 u32 truncated"));
+    }
+    let n = u32::from_le_bytes(data[*offset..*offset + 4].try_into().unwrap());
+    *offset += 4;
+    Ok(n)
+}
+
+/// `getcfilters`: FilterType, StartHeight, StopHash.
+pub fn serialize_getcfilters(filter_type: u8, start_height: u32, stop_hash: &Hash) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(37);
+    buf.push(filter_type);
+    buf.extend_from_slice(&start_height.to_le_bytes());
+    buf.extend_from_slice(stop_hash);
+    buf
+}
+
+pub fn deserialize_getcfilters(data: &[u8]) -> crate::Result<(u8, u32, Hash)> {
+    if data.is_empty() {
+        return Err(wire_err("getcfilters truncated"));
+    }
+    let filter_type = data[0];
+    let mut offset = 1;
+    let start_height = read_u32(data, &mut offset)?;
+    let stop_hash = read_hash(data, &mut offset)?;
+    if offset != data.len() {
+        return Err(wire_err("getcfilters trailing bytes"));
+    }
+    Ok((filter_type, start_height, stop_hash))
+}
+
+/// `cfilter`: FilterType, BlockHash, CompactSize, FilterBytes.
+pub fn serialize_cfilter(
+    filter_type: u8,
+    block_hash: &Hash,
+    filter_data: &[u8],
+) -> crate::Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(33 + 5 + filter_data.len());
+    buf.push(filter_type);
+    buf.extend_from_slice(block_hash);
+    crate::varint::write_varint(&mut buf, filter_data.len() as u64)?;
+    buf.extend_from_slice(filter_data);
+    Ok(buf)
+}
+
+pub fn deserialize_cfilter(data: &[u8]) -> crate::Result<(u8, Hash, Vec<u8>)> {
+    if data.is_empty() {
+        return Err(wire_err("cfilter truncated"));
+    }
+    let filter_type = data[0];
+    let mut offset = 1;
+    let block_hash = read_hash(data, &mut offset)?;
+    let mut cursor = std::io::Cursor::new(&data[offset..]);
+    let len = crate::varint::read_varint(&mut cursor)? as usize;
+    offset += cursor.position() as usize;
+    if data.len() < offset + len {
+        return Err(wire_err("cfilter bytes truncated"));
+    }
+    let filter_data = data[offset..offset + len].to_vec();
+    if offset + len != data.len() {
+        return Err(wire_err("cfilter trailing bytes"));
+    }
+    Ok((filter_type, block_hash, filter_data))
+}
+
+/// `getcfheaders`: FilterType, StartHeight, StopHash.
+pub fn serialize_getcfheaders(filter_type: u8, start_height: u32, stop_hash: &Hash) -> Vec<u8> {
+    serialize_getcfilters(filter_type, start_height, stop_hash)
+}
+
+pub fn deserialize_getcfheaders(data: &[u8]) -> crate::Result<(u8, u32, Hash)> {
+    deserialize_getcfilters(data)
+}
+
+/// `cfheaders`: FilterType, StopHash, PreviousFilterHeader, FilterHashes.
+pub fn serialize_cfheaders(
+    filter_type: u8,
+    stop_hash: &Hash,
+    prev_header: &Hash,
+    filter_hashes: &[Hash],
+) -> crate::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    buf.push(filter_type);
+    buf.extend_from_slice(stop_hash);
+    buf.extend_from_slice(prev_header);
+    crate::varint::write_varint(&mut buf, filter_hashes.len() as u64)?;
+    for hash in filter_hashes {
+        buf.extend_from_slice(hash);
+    }
+    Ok(buf)
+}
+
+pub fn deserialize_cfheaders(data: &[u8]) -> crate::Result<(u8, Hash, Hash, Vec<Hash>)> {
+    if data.is_empty() {
+        return Err(wire_err("cfheaders truncated"));
+    }
+    let filter_type = data[0];
+    let mut offset = 1;
+    let stop_hash = read_hash(data, &mut offset)?;
+    let prev_header = read_hash(data, &mut offset)?;
+    let mut cursor = std::io::Cursor::new(&data[offset..]);
+    let count = crate::varint::read_varint(&mut cursor)? as usize;
+    offset += cursor.position() as usize;
+    let mut hashes = Vec::with_capacity(count.min(1000));
+    for _ in 0..count {
+        hashes.push(read_hash(data, &mut offset)?);
+    }
+    if offset != data.len() {
+        return Err(wire_err("cfheaders trailing bytes"));
+    }
+    Ok((filter_type, stop_hash, prev_header, hashes))
+}
+
+/// `getcfcheckpt`: FilterType, StopHash.
+pub fn serialize_getcfcheckpt(filter_type: u8, stop_hash: &Hash) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(33);
+    buf.push(filter_type);
+    buf.extend_from_slice(stop_hash);
+    buf
+}
+
+pub fn deserialize_getcfcheckpt(data: &[u8]) -> crate::Result<(u8, Hash)> {
+    if data.is_empty() {
+        return Err(wire_err("getcfcheckpt truncated"));
+    }
+    let mut offset = 1;
+    let stop_hash = read_hash(data, &mut offset)?;
+    if offset != data.len() {
+        return Err(wire_err("getcfcheckpt trailing bytes"));
+    }
+    Ok((data[0], stop_hash))
+}
+
+/// `cfcheckpt`: FilterType, StopHash, FilterHeaders.
+pub fn serialize_cfcheckpt(
+    filter_type: u8,
+    stop_hash: &Hash,
+    headers: &[Hash],
+) -> crate::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    buf.push(filter_type);
+    buf.extend_from_slice(stop_hash);
+    crate::varint::write_varint(&mut buf, headers.len() as u64)?;
+    for hash in headers {
+        buf.extend_from_slice(hash);
+    }
+    Ok(buf)
+}
+
+pub fn deserialize_cfcheckpt(data: &[u8]) -> crate::Result<(u8, Hash, Vec<Hash>)> {
+    if data.is_empty() {
+        return Err(wire_err("cfcheckpt truncated"));
+    }
+    let filter_type = data[0];
+    let mut offset = 1;
+    let stop_hash = read_hash(data, &mut offset)?;
+    let mut cursor = std::io::Cursor::new(&data[offset..]);
+    let count = crate::varint::read_varint(&mut cursor)? as usize;
+    offset += cursor.position() as usize;
+    let mut headers = Vec::with_capacity(count.min(1000));
+    for _ in 0..count {
+        headers.push(read_hash(data, &mut offset)?);
+    }
+    if offset != data.len() {
+        return Err(wire_err("cfcheckpt trailing bytes"));
+    }
+    Ok((filter_type, stop_hash, headers))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

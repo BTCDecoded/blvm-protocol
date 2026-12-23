@@ -767,64 +767,137 @@ impl TcpFramedParser {
                 Ok(ProtocolMessage::BlockTxn(wire_msg))
             }
             // UTXO commitment protocol extensions
-            cmd::GETUTXOSET => Ok(ProtocolMessage::GetUTXOSet(bincode::deserialize(payload)?)),
-            cmd::UTXOSET => Ok(ProtocolMessage::UTXOSet(bincode::deserialize(payload)?)),
-            cmd::GETUTXOTIP => Ok(ProtocolMessage::GetUtxoTipCheck(bincode::deserialize(
+            cmd::GETUTXOSET => Ok(ProtocolMessage::GetUTXOSet(
+                crate::bincode_limit::deserialize(payload)?,
+            )),
+            cmd::UTXOSET => Ok(ProtocolMessage::UTXOSet(crate::bincode_limit::deserialize(
                 payload,
             )?)),
-            cmd::UTXOTIP => Ok(ProtocolMessage::UtxoTipCheck(bincode::deserialize(
-                payload,
-            )?)),
-            cmd::GETUTXOCHUNK => Ok(ProtocolMessage::GetUtxoChunk(bincode::deserialize(
-                payload,
-            )?)),
-            cmd::UTXOCHUNK => Ok(ProtocolMessage::UtxoChunk(bincode::deserialize(payload)?)),
-            cmd::GETUTXOPROOF => Ok(ProtocolMessage::GetUTXOProof(bincode::deserialize(
-                payload,
-            )?)),
-            cmd::UTXOPROOF => Ok(ProtocolMessage::UTXOProof(bincode::deserialize(payload)?)),
-            cmd::GETFILTEREDBLOCK => Ok(ProtocolMessage::GetFilteredBlock(bincode::deserialize(
-                payload,
-            )?)),
-            cmd::FILTEREDBLOCK => Ok(ProtocolMessage::FilteredBlock(bincode::deserialize(
-                payload,
-            )?)),
+            cmd::GETUTXOTIP => Ok(ProtocolMessage::GetUtxoTipCheck(
+                crate::bincode_limit::deserialize(payload)?,
+            )),
+            cmd::UTXOTIP => Ok(ProtocolMessage::UtxoTipCheck(
+                crate::bincode_limit::deserialize(payload)?,
+            )),
+            cmd::GETUTXOCHUNK => Ok(ProtocolMessage::GetUtxoChunk(
+                crate::bincode_limit::deserialize(payload)?,
+            )),
+            cmd::UTXOCHUNK => Ok(ProtocolMessage::UtxoChunk(
+                crate::bincode_limit::deserialize(payload)?,
+            )),
+            cmd::GETUTXOPROOF => Ok(ProtocolMessage::GetUTXOProof(
+                crate::bincode_limit::deserialize(payload)?,
+            )),
+            cmd::UTXOPROOF => Ok(ProtocolMessage::UTXOProof(
+                crate::bincode_limit::deserialize(payload)?,
+            )),
+            cmd::GETFILTEREDBLOCK => Ok(ProtocolMessage::GetFilteredBlock(
+                crate::bincode_limit::deserialize(payload)?,
+            )),
+            cmd::FILTEREDBLOCK => Ok(ProtocolMessage::FilteredBlock(
+                crate::bincode_limit::deserialize(payload)?,
+            )),
             // Block Filtering (BIP157)
-            cmd::GETCFILTERS => Ok(ProtocolMessage::GetCfilters(bincode::deserialize(payload)?)),
-            cmd::CFILTER => Ok(ProtocolMessage::Cfilter(bincode::deserialize(payload)?)),
-            cmd::GETCFHEADERS => Ok(ProtocolMessage::GetCfheaders(bincode::deserialize(
-                payload,
-            )?)),
-            cmd::CFHEADERS => Ok(ProtocolMessage::Cfheaders(bincode::deserialize(payload)?)),
-            cmd::GETCFCHECKPT => Ok(ProtocolMessage::GetCfcheckpt(bincode::deserialize(
-                payload,
-            )?)),
-            cmd::CFCHECKPT => Ok(ProtocolMessage::Cfcheckpt(bincode::deserialize(payload)?)),
+            cmd::GETCFILTERS => {
+                let (filter_type, start_height, stop_hash) =
+                    crate::bip157::deserialize_getcfilters(payload)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                Ok(ProtocolMessage::GetCfilters(GetCfiltersMessage {
+                    filter_type,
+                    start_height,
+                    stop_hash,
+                }))
+            }
+            cmd::CFILTER => {
+                let (filter_type, block_hash, filter_data) =
+                    crate::bip157::deserialize_cfilter(payload)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                Ok(ProtocolMessage::Cfilter(CfilterMessage {
+                    filter_type,
+                    block_hash,
+                    num_elements: 0,
+                    filter_data,
+                }))
+            }
+            cmd::GETCFHEADERS => {
+                let (filter_type, start_height, stop_hash) =
+                    crate::bip157::deserialize_getcfheaders(payload)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                Ok(ProtocolMessage::GetCfheaders(GetCfheadersMessage {
+                    filter_type,
+                    start_height,
+                    stop_hash,
+                }))
+            }
+            cmd::CFHEADERS => {
+                let (filter_type, stop_hash, prev, filter_headers) =
+                    crate::bip157::deserialize_cfheaders(payload)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                Ok(ProtocolMessage::Cfheaders(CfheadersMessage {
+                    filter_type,
+                    stop_hash,
+                    prev_header: FilterHeaderData {
+                        filter_hash: prev,
+                        prev_header_hash: [0u8; 32],
+                    },
+                    filter_headers,
+                }))
+            }
+            cmd::GETCFCHECKPT => {
+                let (filter_type, stop_hash) = crate::bip157::deserialize_getcfcheckpt(payload)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                Ok(ProtocolMessage::GetCfcheckpt(GetCfcheckptMessage {
+                    filter_type,
+                    stop_hash,
+                }))
+            }
+            cmd::CFCHECKPT => {
+                let (filter_type, stop_hash, filter_header_hashes) =
+                    crate::bip157::deserialize_cfcheckpt(payload)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                Ok(ProtocolMessage::Cfcheckpt(CfcheckptMessage {
+                    filter_type,
+                    stop_hash,
+                    filter_header_hashes,
+                }))
+            }
             // Payment Protocol (BIP70) - P2P variant
-            cmd::GETPAYMENTREQUEST => Ok(ProtocolMessage::GetPaymentRequest(bincode::deserialize(
+            cmd::GETPAYMENTREQUEST => Ok(ProtocolMessage::GetPaymentRequest(
+                crate::bincode_limit::deserialize(payload)?,
+            )),
+            cmd::PAYMENTREQUEST => Ok(ProtocolMessage::PaymentRequest(
+                crate::bincode_limit::deserialize(payload)?,
+            )),
+            cmd::PAYMENT => Ok(ProtocolMessage::Payment(crate::bincode_limit::deserialize(
                 payload,
             )?)),
-            cmd::PAYMENTREQUEST => Ok(ProtocolMessage::PaymentRequest(bincode::deserialize(
-                payload,
-            )?)),
-            cmd::PAYMENT => Ok(ProtocolMessage::Payment(bincode::deserialize(payload)?)),
-            cmd::PAYMENTACK => Ok(ProtocolMessage::PaymentACK(bincode::deserialize(payload)?)),
+            cmd::PAYMENTACK => Ok(ProtocolMessage::PaymentACK(
+                crate::bincode_limit::deserialize(payload)?,
+            )),
             #[cfg(feature = "ctv")]
-            cmd::PAYMENTPROOF => Ok(ProtocolMessage::PaymentProof(bincode::deserialize(
-                payload,
-            )?)),
+            cmd::PAYMENTPROOF => Ok(ProtocolMessage::PaymentProof(
+                crate::bincode_limit::deserialize(payload)?,
+            )),
             cmd::SETTLEMENTNOTIFICATION => Ok(ProtocolMessage::SettlementNotification(
-                bincode::deserialize(payload)?,
+                crate::bincode_limit::deserialize(payload)?,
             )),
             // Package Relay (BIP 331)
-            cmd::SENDPKGTXN => Ok(ProtocolMessage::SendPkgTxn(bincode::deserialize(payload)?)),
-            cmd::PKGTXN => Ok(ProtocolMessage::PkgTxn(bincode::deserialize(payload)?)),
-            cmd::PKGTXNREJECT => Ok(ProtocolMessage::PkgTxnReject(bincode::deserialize(
+            cmd::SENDPKGTXN => Ok(ProtocolMessage::SendPkgTxn(
+                crate::bincode_limit::deserialize(payload)?,
+            )),
+            cmd::PKGTXN => Ok(ProtocolMessage::PkgTxn(crate::bincode_limit::deserialize(
                 payload,
             )?)),
+            cmd::PKGTXNREJECT => Ok(ProtocolMessage::PkgTxnReject(
+                crate::bincode_limit::deserialize(payload)?,
+            )),
             // Ban List Sharing
-            cmd::GETBANLIST => Ok(ProtocolMessage::GetBanList(bincode::deserialize(payload)?)),
-            cmd::BANLIST => Ok(ProtocolMessage::BanList(bincode::deserialize(payload)?)),
+            cmd::GETBANLIST => Ok(ProtocolMessage::GetBanList(
+                crate::bincode_limit::deserialize(payload)?,
+            )),
+            cmd::BANLIST => Ok(ProtocolMessage::BanList(crate::bincode_limit::deserialize(
+                payload,
+            )?)),
             cmd::GETADDR => Ok(ProtocolMessage::GetAddr),
             cmd::ADDR => {
                 let wire_msg = crate::wire::deserialize_addr(payload)
@@ -837,29 +910,45 @@ impl TcpFramedParser {
                 Ok(ProtocolMessage::AddrV2(wire_msg))
             }
             // Module Registry
-            cmd::GETMODULE => Ok(ProtocolMessage::GetModule(bincode::deserialize(payload)?)),
-            cmd::MODULE => Ok(ProtocolMessage::Module(bincode::deserialize(payload)?)),
-            cmd::GETMODULEBYHASH => Ok(ProtocolMessage::GetModuleByHash(bincode::deserialize(
+            cmd::GETMODULE => Ok(ProtocolMessage::GetModule(
+                crate::bincode_limit::deserialize(payload)?,
+            )),
+            cmd::MODULE => Ok(ProtocolMessage::Module(crate::bincode_limit::deserialize(
                 payload,
             )?)),
-            cmd::MODULEBYHASH => Ok(ProtocolMessage::ModuleByHash(bincode::deserialize(
-                payload,
-            )?)),
-            cmd::MODULEINV => Ok(ProtocolMessage::ModuleInv(bincode::deserialize(payload)?)),
-            cmd::GETMODULELIST => Ok(ProtocolMessage::GetModuleList(bincode::deserialize(
-                payload,
-            )?)),
-            cmd::MODULELIST => Ok(ProtocolMessage::ModuleList(bincode::deserialize(payload)?)),
+            cmd::GETMODULEBYHASH => Ok(ProtocolMessage::GetModuleByHash(
+                crate::bincode_limit::deserialize(payload)?,
+            )),
+            cmd::MODULEBYHASH => Ok(ProtocolMessage::ModuleByHash(
+                crate::bincode_limit::deserialize(payload)?,
+            )),
+            cmd::MODULEINV => Ok(ProtocolMessage::ModuleInv(
+                crate::bincode_limit::deserialize(payload)?,
+            )),
+            cmd::GETMODULELIST => Ok(ProtocolMessage::GetModuleList(
+                crate::bincode_limit::deserialize(payload)?,
+            )),
+            cmd::MODULELIST => Ok(ProtocolMessage::ModuleList(
+                crate::bincode_limit::deserialize(payload)?,
+            )),
             // Mesh networking packets
             cmd::MESH => Ok(ProtocolMessage::MeshPacket(payload.to_vec())),
             #[cfg(feature = "erlay")]
-            cmd::SENDTXRCNCL => Ok(ProtocolMessage::SendTxRcncl(bincode::deserialize(payload)?)),
+            cmd::SENDTXRCNCL => Ok(ProtocolMessage::SendTxRcncl(
+                crate::bincode_limit::deserialize(payload)?,
+            )),
             #[cfg(feature = "erlay")]
-            cmd::REQRECON => Ok(ProtocolMessage::ReqRecon(bincode::deserialize(payload)?)),
+            cmd::REQRECON => Ok(ProtocolMessage::ReqRecon(
+                crate::bincode_limit::deserialize(payload)?,
+            )),
             #[cfg(feature = "erlay")]
-            cmd::REQSKT => Ok(ProtocolMessage::ReqSkt(bincode::deserialize(payload)?)),
+            cmd::REQSKT => Ok(ProtocolMessage::ReqSkt(crate::bincode_limit::deserialize(
+                payload,
+            )?)),
             #[cfg(feature = "erlay")]
-            cmd::SKETCH => Ok(ProtocolMessage::Sketch(bincode::deserialize(payload)?)),
+            cmd::SKETCH => Ok(ProtocolMessage::Sketch(crate::bincode_limit::deserialize(
+                payload,
+            )?)),
             _ => Err(anyhow::anyhow!("Unknown command: {command}")),
         }
     }
@@ -982,12 +1071,54 @@ impl TcpFramedParser {
             }
             ProtocolMessage::FilteredBlock(msg) => (cmd::FILTEREDBLOCK, bincode::serialize(msg)?),
             // Block Filtering (BIP157)
-            ProtocolMessage::GetCfilters(msg) => (cmd::GETCFILTERS, bincode::serialize(msg)?),
-            ProtocolMessage::Cfilter(msg) => (cmd::CFILTER, bincode::serialize(msg)?),
-            ProtocolMessage::GetCfheaders(msg) => (cmd::GETCFHEADERS, bincode::serialize(msg)?),
-            ProtocolMessage::Cfheaders(msg) => (cmd::CFHEADERS, bincode::serialize(msg)?),
-            ProtocolMessage::GetCfcheckpt(msg) => (cmd::GETCFCHECKPT, bincode::serialize(msg)?),
-            ProtocolMessage::Cfcheckpt(msg) => (cmd::CFCHECKPT, bincode::serialize(msg)?),
+            ProtocolMessage::GetCfilters(msg) => (
+                cmd::GETCFILTERS,
+                crate::bip157::serialize_getcfilters(
+                    msg.filter_type,
+                    msg.start_height,
+                    &msg.stop_hash,
+                ),
+            ),
+            ProtocolMessage::Cfilter(msg) => (
+                cmd::CFILTER,
+                crate::bip157::serialize_cfilter(
+                    msg.filter_type,
+                    &msg.block_hash,
+                    &msg.filter_data,
+                )
+                .map_err(|e| anyhow::anyhow!("{e}"))?,
+            ),
+            ProtocolMessage::GetCfheaders(msg) => (
+                cmd::GETCFHEADERS,
+                crate::bip157::serialize_getcfheaders(
+                    msg.filter_type,
+                    msg.start_height,
+                    &msg.stop_hash,
+                ),
+            ),
+            ProtocolMessage::Cfheaders(msg) => (
+                cmd::CFHEADERS,
+                crate::bip157::serialize_cfheaders(
+                    msg.filter_type,
+                    &msg.stop_hash,
+                    &msg.prev_header.filter_hash,
+                    &msg.filter_headers,
+                )
+                .map_err(|e| anyhow::anyhow!("{e}"))?,
+            ),
+            ProtocolMessage::GetCfcheckpt(msg) => (
+                cmd::GETCFCHECKPT,
+                crate::bip157::serialize_getcfcheckpt(msg.filter_type, &msg.stop_hash),
+            ),
+            ProtocolMessage::Cfcheckpt(msg) => (
+                cmd::CFCHECKPT,
+                crate::bip157::serialize_cfcheckpt(
+                    msg.filter_type,
+                    &msg.stop_hash,
+                    &msg.filter_header_hashes,
+                )
+                .map_err(|e| anyhow::anyhow!("{e}"))?,
+            ),
             // Payment Protocol (BIP70) - P2P variant
             ProtocolMessage::GetPaymentRequest(msg) => {
                 (cmd::GETPAYMENTREQUEST, bincode::serialize(msg)?)

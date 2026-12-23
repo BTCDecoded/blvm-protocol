@@ -156,6 +156,14 @@ impl BitcoinAddress {
         if witness_version == 0 && witness_program.len() != 20 && witness_program.len() != 32 {
             return Err(AddressError::InvalidWitnessLength);
         }
+        if witness_version == 1 && witness_program.len() != 32 {
+            return Err(AddressError::InvalidWitnessLength);
+        }
+        if (2..=16).contains(&witness_version)
+            && (witness_program.len() < 2 || witness_program.len() > 40)
+        {
+            return Err(AddressError::InvalidWitnessLength);
+        }
 
         // Validate variant matches witness version
         match (witness_version, variant) {

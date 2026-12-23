@@ -187,6 +187,7 @@ pub mod network;
 pub mod node_tcp;
 
 pub use node_tcp::{ProtocolMessage, TcpFramedParser};
+pub mod bincode_limit;
 pub mod p2p_commands;
 pub mod p2p_frame;
 pub mod p2p_framing;

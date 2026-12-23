@@ -211,6 +211,7 @@ impl NetworkParameters {
     pub fn from_constants(constants: &NetworkConstants) -> Result<Self> {
         let genesis_block = match constants.network_name.as_str() {
             "testnet" => crate::genesis::testnet_genesis(),
+            "testnet4" => crate::genesis::testnet4_genesis(),
             "regtest" => crate::genesis::regtest_genesis(),
             "signet" => crate::genesis::signet_genesis(),
             _ => crate::genesis::mainnet_genesis(),

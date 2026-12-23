@@ -209,13 +209,16 @@ impl InitialSync {
             )));
         }
 
-        // Re-attach peer IDs to the diverse set
+        // Re-attach one peer id per selected address. Diversity already kept one
+        // peer per subnet; a second connection to the same address must not return.
+        let mut seen = std::collections::HashSet::new();
         let diverse_with_ids: Vec<(PeerInfo, String)> = peers
             .iter()
             .filter(|(info, _)| {
                 diverse_infos
                     .iter()
                     .any(|d| d.address == info.address && d.subnet == info.subnet)
+                    && seen.insert((info.address, info.subnet))
             })
             .cloned()
             .collect();
@@ -730,10 +733,22 @@ async fn download_matching_set<C: UtxoCommitmentsNetworkClient>(
                 crate::utxo_commitments::network_integration::UTXO_COIN_CHUNK_LEN,
             )
             .await?;
+        if chunk.coins.len() as u32
+            > crate::utxo_commitments::network_integration::UTXO_COIN_CHUNK_LEN
+        {
+            return Err(UtxoCommitmentError::VerificationFailed(
+                "UTXO set chunk is larger than the requested length".to_string(),
+            ));
+        }
         if index == 0 {
             if chunk.chunk_count == 0 {
                 return Err(UtxoCommitmentError::VerificationFailed(
                     "UTXO set download reported no chunks".to_string(),
+                ));
+            }
+            if u64::from(chunk.chunk_count) > commitment.utxo_count.max(1) {
+                return Err(UtxoCommitmentError::VerificationFailed(
+                    "UTXO set chunk count exceeds the committed coin count".to_string(),
                 ));
             }
             chunk_count = chunk.chunk_count;
