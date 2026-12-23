@@ -59,6 +59,9 @@ pub struct UtxoValue {
 #[cfg(feature = "utxo-commitments")]
 impl Value for UtxoValue {
     fn to_h256(&self) -> H256 {
+        if self.data.is_empty() {
+            return H256::zero();
+        }
         let mut hasher = Sha256::new();
         hasher.update(&self.data);
         let hash = hasher.finalize();
