@@ -128,6 +128,10 @@ fn write_compact_size(n: u64, out: &mut Vec<u8>) {
     out.extend(crate::serialization::encode_varint(n));
 }
 
+pub(crate) fn read_compact_size_prefix(data: &[u8]) -> Option<(u64, usize)> {
+    read_compact_size(data)
+}
+
 fn read_compact_size(data: &[u8]) -> Option<(u64, usize)> {
     let first = *data.first()?;
     match first {

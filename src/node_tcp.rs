@@ -622,29 +622,38 @@ impl TcpFramedParser {
         blvm_spec_lock::ensures(data.len() >= 24 || result.is_err())
     )]
     pub fn parse_message(data: &[u8], allowed_commands: &[&str]) -> Result<ProtocolMessage> {
+        Self::parse_message_with_magic(data, allowed_commands, BITCOIN_MAGIC_MAINNET)
+    }
+
+    /// Parse a framed message using `magic` instead of mainnet.
+    pub fn parse_message_with_magic(
+        data: &[u8],
+        allowed_commands: &[&str],
+        magic: [u8; 4],
+    ) -> Result<ProtocolMessage> {
         use tracing::{debug, warn};
 
+        let expected_magic = u32::from_le_bytes(magic);
         if data.len() >= 4 {
-            let magic = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+            let got = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
             debug!(
                 "Parsing message: magic=0x{:08x}, total_len={}",
-                magic,
+                got,
                 data.len()
             );
-            if magic != BITCOIN_P2P_MAGIC_MAINNET_LE {
+            if got != expected_magic {
                 let header_hex: String = data.iter().take(24).map(|b| format!("{b:02x}")).collect();
                 warn!(
                     "Invalid magic number 0x{:08x}, expected 0x{:08x}. Header hex: {}",
-                    magic, BITCOIN_P2P_MAGIC_MAINNET_LE, header_hex
+                    got, expected_magic, header_hex
                 );
             }
         }
 
-        let (command, payload) =
-            crate::p2p_frame::parse_p2p_frame(data, BITCOIN_P2P_MAGIC_MAINNET_LE, |c| {
-                allowed_commands.contains(&c)
-            })
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let (command, payload) = crate::p2p_frame::parse_p2p_frame(data, expected_magic, |c| {
+            allowed_commands.contains(&c)
+        })
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
 
         debug!("Message command: '{}', data_len={}", command, data.len());
 
@@ -812,10 +821,12 @@ impl TcpFramedParser {
                 let (filter_type, block_hash, filter_data) =
                     crate::bip157::deserialize_cfilter(payload)
                         .map_err(|e| anyhow::anyhow!("{e}"))?;
+                let num_elements = crate::bip157::filter_element_count(&filter_data)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
                 Ok(ProtocolMessage::Cfilter(CfilterMessage {
                     filter_type,
                     block_hash,
-                    num_elements: 0,
+                    num_elements,
                     filter_data,
                 }))
             }
@@ -955,6 +966,14 @@ impl TcpFramedParser {
 
     /// Serialize a protocol message to bytes
     pub fn serialize_message(message: &ProtocolMessage) -> Result<Vec<u8>> {
+        Self::serialize_message_with_magic(message, BITCOIN_MAGIC_MAINNET)
+    }
+
+    /// Serialize a framed message using `magic` instead of mainnet.
+    pub fn serialize_message_with_magic(
+        message: &ProtocolMessage,
+        magic: [u8; 4],
+    ) -> Result<Vec<u8>> {
         let (command, payload) = match message {
             ProtocolMessage::Version(msg) => {
                 // Use proper Bitcoin wire format for version messages
@@ -1172,7 +1191,7 @@ impl TcpFramedParser {
             ProtocolMessage::Sketch(msg) => (cmd::SKETCH, bincode::serialize(msg)?),
         };
 
-        crate::p2p_frame::build_p2p_frame(BITCOIN_MAGIC_MAINNET, command, &payload)
+        crate::p2p_frame::build_p2p_frame(magic, command, &payload)
             .map_err(|e| anyhow::anyhow!("{e}"))
     }
 
