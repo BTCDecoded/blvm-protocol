@@ -86,10 +86,12 @@ pub enum V2Handshake {
     Initiator {
         private_key: [u8; 32],
         ellswift: [u8; 64],
+        magic: [u8; 4],
     },
     Responder {
         private_key: [u8; 32],
         initiator_ellswift: Option<[u8; 64]>,
+        magic: [u8; 4],
     },
 }
 
@@ -487,13 +489,19 @@ fn shared_secret(
     secret.ok_or_else(|| protocol_err("ElligatorSwift ECDH failed"))
 }
 
-fn transport_from_secret(secret: &[u8; 32], initiating: bool) -> V2Transport {
-    session_keys(secret, initiating, MAINNET_MAGIC).transport(initiating)
+fn transport_from_secret(secret: &[u8; 32], initiating: bool, magic: [u8; 4]) -> V2Transport {
+    session_keys(secret, initiating, magic).transport(initiating)
 }
 
 impl V2Handshake {
     /// Create a new initiator handshake. The bytes are the 64-byte ellswift opening.
+    /// Uses mainnet magic. Other networks call [`Self::new_initiator_with_magic`].
     pub fn new_initiator() -> (Vec<u8>, Self) {
+        Self::new_initiator_with_magic(MAINNET_MAGIC)
+    }
+
+    /// Initiator handshake whose HKDF salt includes `magic`.
+    pub fn new_initiator_with_magic(magic: [u8; 4]) -> (Vec<u8>, Self) {
         let mut key_bytes = [0u8; 32];
         getrandom(&mut key_bytes).expect("Failed to generate random bytes");
         let mut aux_rand = [0u8; 32];
@@ -505,17 +513,24 @@ impl V2Handshake {
             Self::Initiator {
                 private_key: key_bytes,
                 ellswift,
+                magic,
             },
         )
     }
 
-    /// Create a new responder handshake.
+    /// Create a new responder handshake. Uses mainnet magic.
     pub fn new_responder() -> Self {
+        Self::new_responder_with_magic(MAINNET_MAGIC)
+    }
+
+    /// Responder handshake whose HKDF salt includes `magic`.
+    pub fn new_responder_with_magic(magic: [u8; 4]) -> Self {
         let mut key_bytes = [0u8; 32];
         getrandom(&mut key_bytes).expect("Failed to generate random bytes");
         Self::Responder {
             private_key: key_bytes,
             initiator_ellswift: None,
+            magic,
         }
     }
 
@@ -529,8 +544,10 @@ impl V2Handshake {
         }
         let mut initiator_ell64 = [0u8; 64];
         initiator_ell64.copy_from_slice(initiator_msg);
-        let responder_private = match self {
-            Self::Responder { private_key, .. } => *private_key,
+        let (responder_private, magic) = match self {
+            Self::Responder {
+                private_key, magic, ..
+            } => (*private_key, *magic),
             _ => return Err(protocol_err("Not a responder handshake")),
         };
         let mut aux_rand = [0u8; 32];
@@ -551,7 +568,7 @@ impl V2Handshake {
         }
         Ok((
             responder_ell64.to_vec(),
-            transport_from_secret(&secret, false),
+            transport_from_secret(&secret, false, magic),
         ))
     }
 
@@ -562,15 +579,16 @@ impl V2Handshake {
         }
         let mut responder_ell64 = [0u8; 64];
         responder_ell64.copy_from_slice(responder_msg);
-        let (private_key, initiator_ell64) = match self {
+        let (private_key, initiator_ell64, magic) = match self {
             Self::Initiator {
                 private_key,
                 ellswift,
-            } => (private_key, ellswift),
+                magic,
+            } => (private_key, ellswift, magic),
             _ => return Err(protocol_err("Not an initiator handshake")),
         };
         let secret = shared_secret(&initiator_ell64, &responder_ell64, &private_key, true)?;
-        Ok(transport_from_secret(&secret, true))
+        Ok(transport_from_secret(&secret, true, magic))
     }
 }
 
@@ -957,6 +975,27 @@ mod tests {
         let prefix = v1_version_prefix(MAINNET_MAGIC);
         assert_eq!(&prefix[..4], &MAINNET_MAGIC);
         assert_eq!(&prefix[4..], b"version\x00\x00\x00\x00\x00");
+    }
+
+    #[test]
+    fn handshake_keys_follow_the_network_magic() {
+        let regtest = [0xfa, 0xbf, 0xb5, 0xda];
+        let (opening, initiator) = V2Handshake::new_initiator_with_magic(regtest);
+        let mut responder = V2Handshake::new_responder_with_magic(regtest);
+        let (reply, mut responder_transport) =
+            responder.process_initiator_message(&opening).unwrap();
+        let mut initiator_transport = initiator.complete_handshake(&reply).unwrap();
+        let packet = initiator_transport.encrypt(b"ping").unwrap();
+        assert_eq!(responder_transport.decrypt(&packet).unwrap(), b"ping");
+
+        let (opening, initiator) = V2Handshake::new_initiator_with_magic(regtest);
+        let mut mainnet_responder = V2Handshake::new_responder();
+        let (reply, mut mainnet_transport) = mainnet_responder
+            .process_initiator_message(&opening)
+            .unwrap();
+        let mut initiator_transport = initiator.complete_handshake(&reply).unwrap();
+        let packet = initiator_transport.encrypt(b"ping").unwrap();
+        assert!(mainnet_transport.decrypt(&packet).is_err());
     }
 
     fn hex32(s: &str) -> [u8; 32] {

@@ -240,7 +240,16 @@ pub fn deserialize_cfilter(data: &[u8]) -> crate::Result<(u8, Hash, Vec<u8>)> {
     if offset + len != data.len() {
         return Err(wire_err("cfilter trailing bytes"));
     }
+    filter_element_count(&filter_data)?;
     Ok((filter_type, block_hash, filter_data))
+}
+
+/// CompactSize `N` at the start of a serialized BIP158 GCS.
+pub fn filter_element_count(filter_data: &[u8]) -> crate::Result<u32> {
+    let Some((counted, _)) = crate::bip158::read_compact_size_prefix(filter_data) else {
+        return Err(wire_err("cfilter element count truncated"));
+    };
+    u32::try_from(counted).map_err(|_| wire_err("cfilter element count exceeds u32"))
 }
 
 /// `getcfheaders`: FilterType, StartHeight, StopHash.
@@ -280,8 +289,11 @@ pub fn deserialize_cfheaders(data: &[u8]) -> crate::Result<(u8, Hash, Hash, Vec<
     let prev_header = read_hash(data, &mut offset)?;
     let mut cursor = std::io::Cursor::new(&data[offset..]);
     let count = crate::varint::read_varint(&mut cursor)? as usize;
+    if count > 2000 {
+        return Err(wire_err("cfheaders count exceeds 2000"));
+    }
     offset += cursor.position() as usize;
-    let mut hashes = Vec::with_capacity(count.min(1000));
+    let mut hashes = Vec::with_capacity(count);
     for _ in 0..count {
         hashes.push(read_hash(data, &mut offset)?);
     }
@@ -374,6 +386,29 @@ mod tests {
             header2.header_hash(),
             concat_hash256(&header2.filter_hash, &header2.prev_header_hash)
         );
+    }
+
+    #[test]
+    fn cfheaders_rejects_more_than_2000_hashes() {
+        let mut payload = vec![0u8];
+        payload.extend_from_slice(&[0u8; 32]);
+        payload.extend_from_slice(&[0u8; 32]);
+        crate::varint::write_varint(&mut payload, 2001).unwrap();
+        payload.extend(std::iter::repeat(0u8).take(2001 * 32));
+        let err = deserialize_cfheaders(&payload).unwrap_err();
+        assert!(err.to_string().contains("2000"), "{err}");
+    }
+
+    #[test]
+    fn cfilter_reads_gcs_element_count() {
+        let filter = CompactBlockFilter {
+            filter_data: std::sync::Arc::new(vec![0x02, 0xaa, 0xbb]),
+            num_elements: 2,
+        };
+        let wire = serialize_cfilter(0, &[0x11; 32], filter.filter_data.as_slice()).unwrap();
+        let (_, _, data) = deserialize_cfilter(&wire).unwrap();
+        assert_eq!(filter_element_count(&data).unwrap(), 2);
+        assert!(deserialize_cfilter(&serialize_cfilter(0, &[0x11; 32], &[]).unwrap()).is_err());
     }
 
     fn concat_hash256(left: &[u8], right: &[u8]) -> [u8; 32] {
