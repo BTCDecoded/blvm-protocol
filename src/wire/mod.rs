@@ -563,27 +563,25 @@ pub fn deserialize_addrv2(data: &[u8]) -> Result<crate::network::AddrV2Message> 
                 "Failed to read address_type: {e}"
             ))))
         })?;
-        let address_type =
-            crate::network::AddressType::from_u8(addr_type_byte[0]).ok_or_else(|| {
-                ProtocolError::Consensus(ConsensusError::Serialization(Cow::Owned(format!(
-                    "Invalid address type: {}",
-                    addr_type_byte[0]
-                ))))
-            })?;
+        let address_type = crate::network::AddressType::from_u8(addr_type_byte[0]);
 
-        // address: CompactSize length + bytes, max 512 (BIP155)
-        let addr_len = read_varint(&mut cursor)? as usize;
-        if addr_len > 512 {
+        // address: CompactSize length + bytes, max 512 (BIP155).
+        // Check against 512 before casting to usize so 32-bit targets cannot truncate.
+        let addr_len_u64 = read_varint(&mut cursor)?;
+        if addr_len_u64 > 512 {
             return Err(ProtocolError::Consensus(ConsensusError::Serialization(
                 Cow::Owned("addrv2 address longer than 512 bytes".to_string()),
             )));
         }
-        if addr_len != address_type.address_length() {
-            return Err(ProtocolError::Consensus(ConsensusError::Serialization(
-                Cow::Owned(format!(
-                    "addrv2 address length {addr_len} does not match network id"
-                )),
-            )));
+        let addr_len = addr_len_u64 as usize;
+        if let Some(known_type) = address_type {
+            if addr_len != known_type.address_length() {
+                return Err(ProtocolError::Consensus(ConsensusError::Serialization(
+                    Cow::Owned(format!(
+                        "addrv2 address length {addr_len} does not match network id"
+                    )),
+                )));
+            }
         }
         let mut address = vec![0u8; addr_len];
         cursor.read_exact(&mut address).map_err(|e| {
@@ -601,11 +599,12 @@ pub fn deserialize_addrv2(data: &[u8]) -> Result<crate::network::AddrV2Message> 
         })?;
         let port = u16::from_be_bytes(port_bytes);
 
-        // Create NetworkAddressV2
-        let addr_v2 =
-            crate::network::NetworkAddressV2::new(time, services, address_type, address, port)?;
-
-        addresses.push(addr_v2);
+        // BIP155: ignore entries with unknown network IDs after validating/skipping their bytes.
+        if let Some(known_type) = address_type {
+            let addr_v2 =
+                crate::network::NetworkAddressV2::new(time, services, known_type, address, port)?;
+            addresses.push(addr_v2);
+        }
     }
 
     Ok(crate::network::AddrV2Message { addresses })
@@ -1663,6 +1662,9 @@ fn deserialize_banlist(data: &[u8]) -> Result<crate::commons::BanListMessage> {
         ProtocolError::Consensus(ConsensusError::Serialization(Cow::Owned(e.to_string())))
     })
 }
+
+#[cfg(test)]
+mod bip155_serialization_tests;
 
 #[cfg(test)]
 mod blocktxn_count {
