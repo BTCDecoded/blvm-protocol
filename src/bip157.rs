@@ -233,11 +233,14 @@ pub fn deserialize_cfilter(data: &[u8]) -> crate::Result<(u8, Hash, Vec<u8>)> {
     let mut cursor = std::io::Cursor::new(&data[offset..]);
     let len = crate::varint::read_varint(&mut cursor)? as usize;
     offset += cursor.position() as usize;
-    if data.len() < offset + len {
+    let end = offset
+        .checked_add(len)
+        .ok_or_else(|| wire_err("cfilter length overflows"))?;
+    if data.len() < end {
         return Err(wire_err("cfilter bytes truncated"));
     }
-    let filter_data = data[offset..offset + len].to_vec();
-    if offset + len != data.len() {
+    let filter_data = data[offset..end].to_vec();
+    if end != data.len() {
         return Err(wire_err("cfilter trailing bytes"));
     }
     filter_element_count(&filter_data)?;
@@ -409,6 +412,21 @@ mod tests {
         let (_, _, data) = deserialize_cfilter(&wire).unwrap();
         assert_eq!(filter_element_count(&data).unwrap(), 2);
         assert!(deserialize_cfilter(&serialize_cfilter(0, &[0x11; 32], &[]).unwrap()).is_err());
+    }
+
+    #[test]
+    fn cfilter_overflow_length_is_an_error() {
+        let mut payload = vec![0u8];
+        payload.extend_from_slice(&[0x11; 32]);
+        payload.push(0xff);
+        payload.extend_from_slice(&(u64::MAX - 41).to_le_bytes());
+        assert_eq!(payload.len(), 42);
+        let err = deserialize_cfilter(&payload).unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.contains("overflow") || text.contains("truncated"),
+            "{text}"
+        );
     }
 
     fn concat_hash256(left: &[u8], right: &[u8]) -> [u8; 32] {
