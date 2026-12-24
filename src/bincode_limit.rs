@@ -17,8 +17,32 @@ pub fn deserialize<T: DeserializeOwned>(data: &[u8]) -> Result<T> {
         ));
     }
     bincode::DefaultOptions::new()
+        .with_fixint_encoding()
         .with_limit(data.len() as u64)
         .reject_trailing_bytes()
         .deserialize(data)
         .map_err(|e| anyhow!("bincode deserialize failed: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::deserialize;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct Sample {
+        request_id: u64,
+        height: u32,
+    }
+
+    #[test]
+    fn fixint_payload_round_trips() {
+        let sample = Sample {
+            request_id: 0xfd,
+            height: 7,
+        };
+        let bytes = bincode::serialize(&sample).expect("serialize");
+        let decoded: Sample = deserialize(&bytes).expect("fixint deserialize");
+        assert_eq!(decoded, sample);
+    }
 }
