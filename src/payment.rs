@@ -575,9 +575,24 @@ impl PaymentProtocolServer {
         original_request: &PaymentRequest,
     ) -> Result<(), Bip70Error> {
         let mut all_outputs = Vec::new();
+        let mut seen_txids = std::collections::HashSet::new();
+        let mut seen_prevouts = std::collections::HashSet::new();
         for tx_bytes in &payment.transactions {
             let (tx, _) = crate::wire::deserialize_tx_with_witness(tx_bytes)
                 .map_err(|e| Bip70Error::SerializationError(format!("Invalid transaction: {e}")))?;
+            let txid = blvm_consensus::block::calculate_tx_id(&tx);
+            if !seen_txids.insert(txid) {
+                return Err(Bip70Error::ValidationError(
+                    "Payment repeats a transaction id".to_string(),
+                ));
+            }
+            for input in &tx.inputs {
+                if !seen_prevouts.insert(input.prevout) {
+                    return Err(Bip70Error::ValidationError(
+                        "Payment transactions share a prevout".to_string(),
+                    ));
+                }
+            }
 
             for output in &tx.outputs {
                 if output.value < 0 {
@@ -848,5 +863,137 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    fn pay_tx(prev: u8, value: i64) -> Vec<u8> {
+        let tx = crate::Transaction {
+            version: 1,
+            inputs: vec![crate::TransactionInput {
+                prevout: crate::OutPoint {
+                    hash: [prev; 32],
+                    index: 0,
+                },
+                script_sig: Vec::new(),
+                sequence: 0xffff_ffff,
+            }]
+            .into(),
+            outputs: vec![crate::TransactionOutput {
+                value,
+                script_pubkey: vec![0x51],
+            }]
+            .into(),
+            lock_time: 0,
+        };
+        crate::wire::serialize_tx(&tx).unwrap()
+    }
+
+    #[test]
+    fn payment_rejects_the_same_transaction_twice() {
+        let key = [3u8; 32];
+        let details = PaymentDetails {
+            network: "main".to_string(),
+            outputs: vec![
+                PaymentOutput {
+                    script: vec![0x51],
+                    amount: Some(1000),
+                },
+                PaymentOutput {
+                    script: vec![0x51],
+                    amount: Some(1000),
+                },
+            ],
+            time: 1,
+            expires: None,
+            memo: None,
+            payment_url: None,
+            merchant_data: None,
+        };
+        let request =
+            PaymentProtocolServer::create_signed_payment_request(details, &key, None).unwrap();
+        let tx = pay_tx(1, 1000);
+        let payment = Payment::new(vec![tx.clone(), tx]);
+        let err =
+            PaymentProtocolServer::process_payment(&payment, &request, Some(&key)).unwrap_err();
+        assert!(err.to_string().contains("repeats a transaction"), "{err}");
+    }
+
+    #[test]
+    fn payment_rejects_two_transactions_that_share_a_prevout() {
+        let key = [4u8; 32];
+        let details = PaymentDetails {
+            network: "main".to_string(),
+            outputs: vec![
+                PaymentOutput {
+                    script: vec![0x51],
+                    amount: Some(1000),
+                },
+                PaymentOutput {
+                    script: vec![0x51],
+                    amount: Some(2000),
+                },
+            ],
+            time: 1,
+            expires: None,
+            memo: None,
+            payment_url: None,
+            merchant_data: None,
+        };
+        let request =
+            PaymentProtocolServer::create_signed_payment_request(details, &key, None).unwrap();
+        let payment = Payment::new(vec![pay_tx(1, 1000), pay_tx(1, 2000)]);
+        let err =
+            PaymentProtocolServer::process_payment(&payment, &request, Some(&key)).unwrap_err();
+        assert!(err.to_string().contains("share a prevout"), "{err}");
+    }
+
+    #[test]
+    fn payment_accepts_one_transaction_that_pays_two_identical_outputs() {
+        let key = [5u8; 32];
+        let details = PaymentDetails {
+            network: "main".to_string(),
+            outputs: vec![
+                PaymentOutput {
+                    script: vec![0x51],
+                    amount: Some(1000),
+                },
+                PaymentOutput {
+                    script: vec![0x51],
+                    amount: Some(1000),
+                },
+            ],
+            time: 1,
+            expires: None,
+            memo: None,
+            payment_url: None,
+            merchant_data: None,
+        };
+        let request =
+            PaymentProtocolServer::create_signed_payment_request(details, &key, None).unwrap();
+        let tx = crate::Transaction {
+            version: 1,
+            inputs: vec![crate::TransactionInput {
+                prevout: crate::OutPoint {
+                    hash: [1u8; 32],
+                    index: 0,
+                },
+                script_sig: Vec::new(),
+                sequence: 0xffff_ffff,
+            }]
+            .into(),
+            outputs: vec![
+                crate::TransactionOutput {
+                    value: 1000,
+                    script_pubkey: vec![0x51],
+                },
+                crate::TransactionOutput {
+                    value: 1000,
+                    script_pubkey: vec![0x51],
+                },
+            ]
+            .into(),
+            lock_time: 0,
+        };
+        let payment = Payment::new(vec![crate::wire::serialize_tx(&tx).unwrap()]);
+        PaymentProtocolServer::process_payment(&payment, &request, Some(&key)).unwrap();
     }
 }
