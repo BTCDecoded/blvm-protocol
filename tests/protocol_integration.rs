@@ -326,13 +326,23 @@ fn test_connect_rejects_invalid_merkle_root() {
     block.header = mine_regtest(block.header.clone());
 
     let utxos = UtxoSet::default();
-    let (result, _) = connect_regtest_block(&engine, &block, &utxos, 0);
-    match result {
-        ValidationResult::Invalid(reason) => assert!(
-            reason.contains("Block merkle root does not match transactions"),
+    let mut context = ProtocolValidationContext::new(ProtocolVersion::Regtest, 0).unwrap();
+    context.network_time = block.header.timestamp;
+    context.median_time_past = block.header.timestamp.saturating_sub(1);
+    let witnesses = witnesses_for(&block);
+    match engine.validate_and_connect_block(&block, &witnesses, &utxos, 0, None, &context) {
+        Err(err) => {
+            let msg = err.to_string();
+            assert!(
+                msg.contains("merkle") || msg.contains("Merkle"),
+                "bad merkle root rejected for the wrong reason: {msg}"
+            );
+        }
+        Ok((ValidationResult::Invalid(reason), _)) => assert!(
+            reason.contains("merkle") || reason.contains("Merkle"),
             "bad merkle root rejected for the wrong reason: {reason}"
         ),
-        other => panic!("bad merkle root must not connect as Valid: {other:?}"),
+        Ok((other, _)) => panic!("bad merkle root must not connect as Valid: {other:?}"),
     }
 }
 

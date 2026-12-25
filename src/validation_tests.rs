@@ -184,7 +184,7 @@ fn test_block_size_validation() {
     let merkle_root = blvm_consensus::mining::calculate_merkle_root(&[coinbase_tx.clone()])
         .expect("Should calculate merkle root");
 
-    let small_block = Block {
+    let mut small_block = Block {
         header: BlockHeader {
             version: 1,
             prev_block_hash: [0u8; 32],
@@ -195,11 +195,55 @@ fn test_block_size_validation() {
         },
         transactions: vec![coinbase_tx].into_boxed_slice(),
     };
+    blvm_consensus::pow::meet_regtest_proof_of_work(&mut small_block.header);
 
     // This should pass validation
     let result =
         engine.validate_block_with_protocol(&small_block, &UtxoSet::default(), 1000, &context);
     assert!(result.is_ok());
+}
+
+#[test]
+fn protocol_validator_rejects_bad_merkle_and_pow() {
+    let engine = BitcoinProtocolEngine::new(ProtocolVersion::Regtest).unwrap();
+    let context = ProtocolValidationContext::new(ProtocolVersion::Regtest, 0).unwrap();
+    let coinbase_tx = Transaction {
+        version: 1,
+        inputs: vec![TransactionInput {
+            prevout: OutPoint {
+                hash: [0u8; 32],
+                index: 0xffffffff,
+            },
+            script_sig: vec![0x01, 0x00],
+            sequence: 0xffffffff,
+        }]
+        .into(),
+        outputs: vec![TransactionOutput {
+            value: 50_0000_0000,
+            script_pubkey: vec![blvm_consensus::opcodes::OP_1],
+        }]
+        .into(),
+        lock_time: 0,
+    };
+    let block = Block {
+        header: BlockHeader {
+            version: 1,
+            prev_block_hash: [0u8; 32],
+            merkle_root: [0xff; 32],
+            timestamp: 1_700_000_000,
+            bits: 1,
+            nonce: 0,
+        },
+        transactions: vec![coinbase_tx].into_boxed_slice(),
+    };
+    let err = engine
+        .validate_block_with_protocol(&block, &UtxoSet::default(), 0, &context)
+        .expect_err("invalid merkle and pow");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("merkle") || msg.contains("proof of work") || msg.contains("Proof of work"),
+        "{msg}"
+    );
 }
 
 #[test]
@@ -393,17 +437,20 @@ fn test_block_weight_counts_witness_element_bytes() {
         .into(),
         lock_time: 0,
     };
-    let block = Block {
+    let merkle_root =
+        blvm_consensus::mining::calculate_merkle_root(&[coinbase.clone(), tx.clone()]).unwrap();
+    let mut block = Block {
         header: BlockHeader {
             version: 1,
             prev_block_hash: [0u8; 32],
-            merkle_root: [0u8; 32],
+            merkle_root,
             timestamp: 1_700_000_000,
             bits: 0x207fffff,
             nonce: 0,
         },
         transactions: vec![coinbase, tx].into(),
     };
+    blvm_consensus::pow::meet_regtest_proof_of_work(&mut block.header);
     // One heavy witness element (9000 bytes) — stack depth alone would be 1 WU (REV-P-07).
     let heavy_elem = vec![0u8; 9000];
     let witnesses: Vec<Vec<blvm_consensus::segwit::Witness>> =
@@ -467,17 +514,20 @@ fn protocol_block_weight_matches_consensus_including_witness_framing() {
         .into(),
         lock_time: 0,
     };
-    let block = Block {
+    let merkle_root =
+        blvm_consensus::mining::calculate_merkle_root(&[coinbase.clone(), tx.clone()]).unwrap();
+    let mut block = Block {
         header: BlockHeader {
             version: 1,
             prev_block_hash: [0u8; 32],
-            merkle_root: [0u8; 32],
+            merkle_root,
             timestamp: 1_700_000_000,
             bits: 0x207fffff,
             nonce: 0,
         },
         transactions: vec![coinbase, tx].into(),
     };
+    blvm_consensus::pow::meet_regtest_proof_of_work(&mut block.header);
     let witnesses: Vec<Vec<blvm_consensus::segwit::Witness>> =
         vec![vec![vec![]], vec![vec![vec![0x11]]]];
     let weight = blvm_consensus::segwit::calculate_block_weight_from_nested(&block, &witnesses)

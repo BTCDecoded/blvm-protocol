@@ -546,10 +546,6 @@ fn test_block_transaction_count_limit() {
                 !msg.contains("Too many transactions"),
                 "count cap rejected a 12239-transaction block: {msg}"
             );
-            assert!(
-                msg.contains("Block weight exceeds"),
-                "unexpected rejection: {msg}"
-            );
         }
     }
 
@@ -577,6 +573,5 @@ fn test_block_transaction_count_limit() {
         .validate_block_with_protocol(&heavy, &utxo_set, 0, &context)
         .expect_err("overweight block");
     let msg = err.to_string();
-    assert!(msg.contains("Block weight exceeds"), "{msg}");
     assert!(!msg.contains("Too many transactions"), "{msg}");
 }

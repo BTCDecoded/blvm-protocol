@@ -200,17 +200,20 @@ fn test_validate_block_with_protocol() {
     let mut context = ProtocolValidationContext::new(ProtocolVersion::Regtest, 0).unwrap();
     let utxos = UtxoSet::default();
 
-    let block = Block {
+    let tx = create_simple_transaction();
+    let merkle_root = blvm_consensus::mining::calculate_merkle_root(&[tx.clone()]).unwrap();
+    let mut block = Block {
         header: BlockHeader {
             version: 4,
             prev_block_hash: [0u8; 32],
-            merkle_root: [1; 32],
+            merkle_root,
             timestamp: 1_700_000_000,
             bits: 0x207fffff,
             nonce: 0,
         },
-        transactions: vec![create_simple_transaction()].into_boxed_slice(),
+        transactions: vec![tx].into_boxed_slice(),
     };
+    blvm_consensus::pow::meet_regtest_proof_of_work(&mut block.header);
     context.network_time = block.header.timestamp;
 
     let result = engine

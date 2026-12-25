@@ -7,6 +7,6 @@ use blvm_protocol::wire::deserialize_message;
 use blvm_protocol_fuzz::build_mainnet_frame;
 use libfuzzer_sys::fuzz_target;
 fuzz_target!(|data: &[u8]| {
-    let frame = build_mainnet_frame("filteredblock", data);
+    let frame = build_mainnet_frame("filtblock", data);
     let _ = deserialize_message(&mut Cursor::new(&frame), BITCOIN_MAGIC_MAINNET);
 });

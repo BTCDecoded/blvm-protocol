@@ -348,7 +348,16 @@ impl TransactionType {
             return false;
         }
 
-        let avg: f64 = values.iter().sum::<i64>() as f64 / values.len() as f64;
+        let Some(sum) = values
+            .iter()
+            .try_fold(0i128, |acc, &value| acc.checked_add(i128::from(value)))
+        else {
+            return false;
+        };
+        let avg: f64 = sum as f64 / values.len() as f64;
+        if avg == 0.0 {
+            return values.iter().all(|&value| value == 0);
+        }
 
         for &value in values {
             let diff = (value as f64 - avg).abs() / avg;
@@ -398,6 +407,14 @@ impl TransactionType {
 mod tests {
     use super::*;
     use blvm_consensus::types::ByteString;
+
+    #[test]
+    fn similar_values_i64_max_does_not_panic() {
+        let values = [i64::MAX, i64::MAX, i64::MAX, i64::MAX, i64::MAX];
+        assert!(TransactionType::has_similar_values(&values, 0.1));
+        let mixed = [i64::MAX, i64::MIN, i64::MAX, i64::MIN, 0];
+        let _ = TransactionType::has_similar_values(&mixed, 0.1);
+    }
 
     #[test]
     fn test_detect_p2pkh() {
