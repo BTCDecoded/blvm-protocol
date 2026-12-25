@@ -13,7 +13,7 @@ pub mod cmd {
     pub const CFILTER: &str = "cfilter";
     pub const CMPCTBLOCK: &str = "cmpctblock";
     pub const FEEFILTER: &str = "feefilter";
-    pub const FILTEREDBLOCK: &str = "filteredblock";
+    pub const FILTEREDBLOCK: &str = "filtblock";
     pub const GETADDR: &str = "getaddr";
     pub const GETBANLIST: &str = "getbanlist";
     pub const GETBLOCKTXN: &str = "getblocktxn";
@@ -21,12 +21,12 @@ pub mod cmd {
     pub const GETCFHEADERS: &str = "getcfheaders";
     pub const GETCFILTERS: &str = "getcfilters";
     pub const GETDATA: &str = "getdata";
-    pub const GETFILTEREDBLOCK: &str = "getfilteredblock";
+    pub const GETFILTEREDBLOCK: &str = "getfiltblock";
     pub const GETHEADERS: &str = "getheaders";
     pub const GETMODULE: &str = "getmodule";
-    pub const GETMODULEBYHASH: &str = "getmodulebyhash";
-    pub const GETMODULELIST: &str = "getmodulelist";
-    pub const GETPAYMENTREQUEST: &str = "getpaymentrequest";
+    pub const GETMODULEBYHASH: &str = "getmodbyhash";
+    pub const GETMODULELIST: &str = "getmodlist";
+    pub const GETPAYMENTREQUEST: &str = "getpayreq";
     pub const GETPKGTXNS: &str = "getpkgtxns";
     pub const GETUTXOPROOF: &str = "getutxoproof";
     pub const GETUTXOSET: &str = "getutxoset";
@@ -45,7 +45,7 @@ pub mod cmd {
     pub const PAYMENT: &str = "payment";
     pub const PAYMENTACK: &str = "paymentack";
     pub const PAYMENTPROOF: &str = "paymentproof";
-    pub const PAYMENTREQUEST: &str = "paymentrequest";
+    pub const PAYMENTREQUEST: &str = "paymentreq";
     pub const PING: &str = "ping";
     pub const PKGTXN: &str = "pkgtxn";
     pub const PKGTXNREJECT: &str = "pkgtxnreject";
@@ -59,7 +59,7 @@ pub mod cmd {
     pub const SENDPACKAGES: &str = "sendpackages";
     pub const SENDPKGTXN: &str = "sendpkgtxn";
     pub const SENDTXRCNCL: &str = "sendtxrcncl";
-    pub const SETTLEMENTNOTIFICATION: &str = "settlementnotification";
+    pub const SETTLEMENTNOTIFICATION: &str = "settlenotify";
     pub const SKETCH: &str = "sketch";
     pub const TX: &str = "tx";
     pub const UTXOPROOF: &str = "utxoproof";
@@ -69,4 +69,35 @@ pub mod cmd {
     pub const VERACK: &str = "verack";
     pub const VERSION: &str = "version";
     pub const WTXIDRELAY: &str = "wtxidrelay";
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cmd;
+
+    #[test]
+    fn shortened_commands_fit_the_twelve_byte_field() {
+        for name in [
+            cmd::FILTEREDBLOCK,
+            cmd::GETFILTEREDBLOCK,
+            cmd::GETMODULEBYHASH,
+            cmd::GETMODULELIST,
+            cmd::GETPAYMENTREQUEST,
+            cmd::PAYMENTREQUEST,
+            cmd::SETTLEMENTNOTIFICATION,
+        ] {
+            assert!(name.len() <= 12, "{name} is {} bytes", name.len());
+        }
+        for name in [
+            "filteredblock",
+            "getfilteredblock",
+            "getmodulebyhash",
+            "getmodulelist",
+            "getpaymentrequest",
+            "paymentrequest",
+            "settlementnotification",
+        ] {
+            assert!(name.len() > 12, "{name}");
+        }
+    }
 }

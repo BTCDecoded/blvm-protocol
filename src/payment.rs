@@ -65,6 +65,36 @@ fn verify_sig(sig_bytes: &[u8], pubkey: &[u8], hash: &[u8; 32]) -> Result<(), Bi
     }
 }
 
+fn payment_request_signing_hash(
+    details: &PaymentDetails,
+    authorized_refunds: &Option<Vec<SignedRefundAddress>>,
+) -> Result<[u8; 32], Bip70Error> {
+    let mut serialized =
+        bincode::serialize(details).map_err(|e| Bip70Error::SerializationError(e.to_string()))?;
+    let refunds = bincode::serialize(authorized_refunds)
+        .map_err(|e| Bip70Error::SerializationError(e.to_string()))?;
+    serialized.extend_from_slice(&refunds);
+    Ok(Sha256::digest(&serialized).into())
+}
+
+fn refund_signing_hash(
+    address: &PaymentOutput,
+    request: Option<&PaymentRequest>,
+) -> Result<[u8; 32], Bip70Error> {
+    let mut serialized =
+        bincode::serialize(address).map_err(|e| Bip70Error::SerializationError(e.to_string()))?;
+    if let Some(request) = request {
+        let request_hash = payment_request_signing_hash(
+            &request.payment_details,
+            &request.authorized_refund_addresses,
+        )?;
+        serialized.extend_from_slice(&request_hash);
+        serialized.extend_from_slice(request.payment_details.network.as_bytes());
+        serialized.extend_from_slice(&request.payment_details.expires.unwrap_or(0).to_le_bytes());
+    }
+    Ok(Sha256::digest(&serialized).into())
+}
+
 /// Derive compressed public key bytes (33 bytes) from a raw secret key scalar.
 fn pubkey_bytes_from_secret(seckey: &[u8; 32]) -> Result<[u8; 33], Bip70Error> {
     let mut sec = Scalar::zero();
@@ -246,9 +276,8 @@ impl PaymentRequest {
 
     /// Sign payment request with merchant's private key (raw 32-byte scalar).
     pub fn sign(&mut self, private_key: &[u8; 32]) -> Result<(), Bip70Error> {
-        let serialized = bincode::serialize(&self.payment_details)
-            .map_err(|e| Bip70Error::SerializationError(e.to_string()))?;
-        let hash: [u8; 32] = Sha256::digest(&serialized).into();
+        let hash =
+            payment_request_signing_hash(&self.payment_details, &self.authorized_refund_addresses)?;
         let pubkey = pubkey_bytes_from_secret(private_key)?;
         self.signature = Some(sign_compact(&hash, private_key)?);
         self.merchant_pubkey = Some(pubkey.to_vec());
@@ -265,9 +294,8 @@ impl PaymentRequest {
             .signature
             .as_ref()
             .ok_or_else(|| Bip70Error::SignatureError("No signature".to_string()))?;
-        let serialized = bincode::serialize(&self.payment_details)
-            .map_err(|e| Bip70Error::SerializationError(e.to_string()))?;
-        let hash: [u8; 32] = Sha256::digest(&serialized).into();
+        let hash =
+            payment_request_signing_hash(&self.payment_details, &self.authorized_refund_addresses)?;
         verify_sig(sig, pubkey, &hash)
             .map_err(|_| Bip70Error::SignatureError("Signature verification failed".to_string()))
     }
@@ -323,6 +351,15 @@ impl Payment {
         authorized_refunds: &[SignedRefundAddress],
         merchant_pubkey: &[u8],
     ) -> Result<(), Bip70Error> {
+        self.validate_refund_addresses_for_request(authorized_refunds, merchant_pubkey, None)
+    }
+
+    pub fn validate_refund_addresses_for_request(
+        &self,
+        authorized_refunds: &[SignedRefundAddress],
+        merchant_pubkey: &[u8],
+        request: Option<&PaymentRequest>,
+    ) -> Result<(), Bip70Error> {
         if let Some(ref refund_to) = self.refund_to {
             for refund_addr in refund_to {
                 let matched = authorized_refunds.iter().find(|auth| {
@@ -335,7 +372,11 @@ impl Payment {
                         refund_addr.script
                     )));
                 };
-                PaymentProtocolServer::verify_refund_address(auth, merchant_pubkey)?;
+                PaymentProtocolServer::verify_refund_address_for_request(
+                    auth,
+                    merchant_pubkey,
+                    request,
+                )?;
             }
         }
         Ok(())
@@ -479,12 +520,29 @@ impl PaymentProtocolServer {
         merchant_private_key: Option<&[u8; 32]>,
     ) -> Result<PaymentACK, Bip70Error> {
         payment.validate()?;
-        if let Some(ref authorized_refunds) = original_request.authorized_refund_addresses {
-            let pubkey = original_request
-                .merchant_pubkey
-                .as_deref()
-                .ok_or_else(|| Bip70Error::SignatureError("No merchant public key".to_string()))?;
-            payment.validate_refund_addresses(authorized_refunds, pubkey)?;
+        original_request.validate()?;
+        match original_request.authorized_refund_addresses.as_deref() {
+            Some(authorized_refunds) => {
+                let pubkey = original_request.merchant_pubkey.as_deref().ok_or_else(|| {
+                    Bip70Error::SignatureError("No merchant public key".to_string())
+                })?;
+                payment.validate_refund_addresses_for_request(
+                    authorized_refunds,
+                    pubkey,
+                    Some(original_request),
+                )?;
+            }
+            None => {
+                if payment
+                    .refund_to
+                    .as_ref()
+                    .is_some_and(|refunds| !refunds.is_empty())
+                {
+                    return Err(Bip70Error::InvalidPayment(
+                        "Refund address not authorized".to_string(),
+                    ));
+                }
+            }
         }
         if let Some(ref pm_data) = payment.merchant_data {
             if let Some(ref req_data) = original_request.payment_details.merchant_data {
@@ -564,9 +622,16 @@ impl PaymentProtocolServer {
         address: PaymentOutput,
         merchant_private_key: &[u8; 32],
     ) -> Result<SignedRefundAddress, Bip70Error> {
-        let serialized = bincode::serialize(&address)
-            .map_err(|e| Bip70Error::SerializationError(e.to_string()))?;
-        let hash: [u8; 32] = Sha256::digest(&serialized).into();
+        Self::sign_refund_address_for_request(address, merchant_private_key, None)
+    }
+
+    /// Sign a refund address bound to one payment request's hash, network, and expiry.
+    pub fn sign_refund_address_for_request(
+        address: PaymentOutput,
+        merchant_private_key: &[u8; 32],
+        request: Option<&PaymentRequest>,
+    ) -> Result<SignedRefundAddress, Bip70Error> {
+        let hash = refund_signing_hash(&address, request)?;
         Ok(SignedRefundAddress {
             address,
             signature: sign_compact(&hash, merchant_private_key)?,
@@ -578,9 +643,15 @@ impl PaymentProtocolServer {
         signed_refund: &SignedRefundAddress,
         merchant_pubkey: &[u8],
     ) -> Result<(), Bip70Error> {
-        let serialized = bincode::serialize(&signed_refund.address)
-            .map_err(|e| Bip70Error::SerializationError(e.to_string()))?;
-        let hash: [u8; 32] = Sha256::digest(&serialized).into();
+        Self::verify_refund_address_for_request(signed_refund, merchant_pubkey, None)
+    }
+
+    pub fn verify_refund_address_for_request(
+        signed_refund: &SignedRefundAddress,
+        merchant_pubkey: &[u8],
+        request: Option<&PaymentRequest>,
+    ) -> Result<(), Bip70Error> {
+        let hash = refund_signing_hash(&signed_refund.address, request)?;
         verify_sig(&signed_refund.signature, merchant_pubkey, &hash).map_err(|_| {
             Bip70Error::SignatureError("Refund address signature verification failed".to_string())
         })
@@ -713,5 +784,69 @@ mod tests {
 
         let empty_payment = Payment::new(vec![]);
         assert!(empty_payment.validate().is_err());
+    }
+
+    #[test]
+    fn process_payment_rejects_expired_request_and_unlisted_refund() {
+        let key = [7u8; 32];
+        let details = PaymentDetails {
+            network: "main".to_string(),
+            outputs: vec![PaymentOutput {
+                script: vec![blvm_consensus::opcodes::OP_1],
+                amount: Some(1000),
+            }],
+            time: 1,
+            expires: Some(1),
+            memo: None,
+            payment_url: None,
+            merchant_data: None,
+        };
+        let request =
+            PaymentProtocolServer::create_signed_payment_request(details, &key, None).unwrap();
+        let payment = Payment::new(vec![vec![1, 2, 3]]);
+        let expired = PaymentProtocolServer::process_payment(&payment, &request, Some(&key));
+        assert!(expired.is_err());
+
+        let mut live = request.clone();
+        live.payment_details.expires = None;
+        live.sign(&key).unwrap();
+        let mut with_refund = payment.clone();
+        with_refund.refund_to = Some(vec![PaymentOutput {
+            script: vec![0x51],
+            amount: Some(1),
+        }]);
+        let refused = PaymentProtocolServer::process_payment(&with_refund, &live, Some(&key));
+        assert!(refused.is_err());
+    }
+
+    #[test]
+    fn refund_signature_from_one_request_does_not_verify_on_another() {
+        let key = [9u8; 32];
+        let pubkey = pubkey_bytes_from_secret(&key).unwrap();
+        let addr = PaymentOutput {
+            script: vec![0x51],
+            amount: Some(5),
+        };
+        let request_a = PaymentRequest::new("main".to_string(), vec![addr.clone()], 10);
+        let request_b = PaymentRequest::new("test".to_string(), vec![addr.clone()], 11);
+        let signed =
+            PaymentProtocolServer::sign_refund_address_for_request(addr, &key, Some(&request_a))
+                .unwrap();
+        assert!(
+            PaymentProtocolServer::verify_refund_address_for_request(
+                &signed,
+                &pubkey,
+                Some(&request_a)
+            )
+            .is_ok()
+        );
+        assert!(
+            PaymentProtocolServer::verify_refund_address_for_request(
+                &signed,
+                &pubkey,
+                Some(&request_b)
+            )
+            .is_err()
+        );
     }
 }

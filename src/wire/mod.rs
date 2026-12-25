@@ -54,11 +54,9 @@ pub fn serialize_message(message: &NetworkMessage, magic_bytes: [u8; 4]) -> Resu
         #[cfg(feature = "utxo-commitments")]
         NetworkMessage::UTXOSet(us) => ("utxoset", serialize_utxoset(us)?),
         #[cfg(feature = "utxo-commitments")]
-        NetworkMessage::GetFilteredBlock(gfb) => {
-            ("getfilteredblock", serialize_getfilteredblock(gfb)?)
-        }
+        NetworkMessage::GetFilteredBlock(gfb) => ("getfiltblock", serialize_getfilteredblock(gfb)?),
         #[cfg(feature = "utxo-commitments")]
-        NetworkMessage::FilteredBlock(fb) => ("filteredblock", serialize_filteredblock(fb)?),
+        NetworkMessage::FilteredBlock(fb) => ("filtblock", serialize_filteredblock(fb)?),
         NetworkMessage::GetBanList(gbl) => ("getbanlist", serialize_getbanlist(gbl)?),
         NetworkMessage::BanList(bl) => ("banlist", serialize_banlist(bl)?),
     };
@@ -210,11 +208,9 @@ pub fn deserialize_message<R: Read>(
         #[cfg(feature = "utxo-commitments")]
         "utxoset" => NetworkMessage::UTXOSet(deserialize_utxoset(&payload)?),
         #[cfg(feature = "utxo-commitments")]
-        "getfilteredblock" => {
-            NetworkMessage::GetFilteredBlock(deserialize_getfilteredblock(&payload)?)
-        }
+        "getfiltblock" => NetworkMessage::GetFilteredBlock(deserialize_getfilteredblock(&payload)?),
         #[cfg(feature = "utxo-commitments")]
-        "filteredblock" => NetworkMessage::FilteredBlock(deserialize_filteredblock(&payload)?),
+        "filtblock" => NetworkMessage::FilteredBlock(deserialize_filteredblock(&payload)?),
         "getbanlist" => NetworkMessage::GetBanList(deserialize_getbanlist(&payload)?),
         "banlist" => NetworkMessage::BanList(deserialize_banlist(&payload)?),
         _ => {
@@ -1548,9 +1544,13 @@ pub fn deserialize_blocktxn(data: &[u8]) -> Result<crate::network::BlockTxnMessa
             Cow::Owned("BlockTxn too many transactions".to_string()),
         )));
     }
-    let mut transactions = Vec::with_capacity(count);
-    let mut all_witnesses = Vec::with_capacity(count);
     let mut pos = 32 + (cursor.position() as usize);
+    let remaining = data.len().saturating_sub(pos);
+    // Cap the reservation by bytes still on the wire. A count of 50,000 with a
+    // short payload must not allocate 50,000 transaction slots.
+    let cap = count.min(remaining);
+    let mut transactions = Vec::with_capacity(cap);
+    let mut all_witnesses = Vec::with_capacity(cap);
     for _ in 0..count {
         if pos >= data.len() {
             return Err(ProtocolError::Consensus(ConsensusError::Serialization(
@@ -1697,5 +1697,47 @@ mod blocktxn_count {
         let err = deserialize_blocktxn(&over).unwrap_err();
         let text = format!("{err:?}");
         assert!(text.contains("too many"), "{text}");
+    }
+
+    #[test]
+    fn short_blocktxn_with_huge_count_does_not_need_a_full_reservation() {
+        let mut payload = vec![0u8; 32];
+        payload.push(0xfd);
+        payload.extend_from_slice(&50_000u16.to_le_bytes());
+        let err = deserialize_blocktxn(&payload).unwrap_err();
+        let text = format!("{err:?}");
+        assert!(
+            text.contains("truncated") || text.contains("Truncated") || text.contains("short"),
+            "{text}"
+        );
+    }
+}
+
+#[cfg(all(test, feature = "utxo-commitments"))]
+mod shortened_filter_commands {
+    use super::{deserialize_message, serialize_message};
+    use crate::commons::{FilterPreferences, GetFilteredBlockMessage};
+    use crate::network::NetworkMessage;
+    use crate::p2p_framing::BITCOIN_MAGIC_MAINNET;
+    use std::io::Cursor;
+
+    #[test]
+    fn shortened_filtered_block_commands_round_trip() {
+        let message = NetworkMessage::GetFilteredBlock(GetFilteredBlockMessage {
+            request_id: 7,
+            block_hash: [0x11; 32],
+            filter_preferences: FilterPreferences {
+                filter_ordinals: false,
+                filter_dust: false,
+                filter_brc20: false,
+                min_output_value: 0,
+            },
+            include_bip158_filter: true,
+        });
+        let wire = serialize_message(&message, BITCOIN_MAGIC_MAINNET).unwrap();
+        assert_eq!(&wire[4..16], b"getfiltblock");
+        let (parsed, _) =
+            deserialize_message(&mut Cursor::new(&wire), BITCOIN_MAGIC_MAINNET).unwrap();
+        assert_eq!(parsed, message);
     }
 }

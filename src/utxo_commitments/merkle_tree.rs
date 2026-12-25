@@ -115,6 +115,11 @@ impl UtxoMerkleTree {
 
     /// Insert a UTXO into the tree
     pub fn insert(&mut self, outpoint: OutPoint, utxo: UTXO) -> UtxoCommitmentResult<Hash> {
+        if self.get(&outpoint)?.is_some() {
+            return Err(UtxoCommitmentError::MerkleTreeError(
+                "duplicate UTXO insert".to_string(),
+            ));
+        }
         // Hash the OutPoint to get a key
         let key = self.hash_outpoint(&outpoint);
 
@@ -156,6 +161,11 @@ impl UtxoMerkleTree {
 
     /// Remove a UTXO from the tree (by updating with zero value)
     pub fn remove(&mut self, outpoint: &OutPoint, utxo: &UTXO) -> UtxoCommitmentResult<Hash> {
+        if self.get(outpoint)?.is_none() {
+            return Err(UtxoCommitmentError::MerkleTreeError(
+                "missing UTXO remove".to_string(),
+            ));
+        }
         // Hash the OutPoint to get a key
         let key = self.hash_outpoint(outpoint);
 

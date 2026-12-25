@@ -33,8 +33,8 @@ const COMMANDS: &[&str] = &[
     "blocktxn",
     "getutxoset",
     "utxoset",
-    "getfilteredblock",
-    "filteredblock",
+    "getfiltblock",
+    "filtblock",
     "getbanlist",
     "banlist",
 ];

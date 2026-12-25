@@ -265,7 +265,77 @@ impl BitcoinProtocolEngine {
             self.apply_transaction_protocol_validation(tx, context)?;
         }
 
+        self.apply_consensus_header_and_structure(block, context)?;
+
         Ok(())
+    }
+
+    /// Header and structure checks that do not need the UTXO set.
+    ///
+    /// Tip connect still runs `connect_block`. This path must still refuse a
+    /// block whose merkle root, proof of work, timestamp, or coinbase layout
+    /// is invalid, including side blocks stored without becoming the tip.
+    fn apply_consensus_header_and_structure(
+        &self,
+        block: &Block,
+        context: &ProtocolValidationContext,
+    ) -> Result<()> {
+        if block.transactions.is_empty() {
+            return Err(ProtocolError::Validation(
+                "Block must contain at least one transaction".into(),
+            ));
+        }
+        if !blvm_consensus::transaction::is_coinbase(&block.transactions[0]) {
+            return Err(ProtocolError::Validation(
+                "First transaction must be coinbase".into(),
+            ));
+        }
+        if block.transactions[1..]
+            .iter()
+            .any(blvm_consensus::transaction::is_coinbase)
+        {
+            return Err(ProtocolError::Validation(
+                "Only the first transaction may be coinbase".into(),
+            ));
+        }
+        if block.header.timestamp == 0 {
+            return Err(ProtocolError::Validation(
+                "Block timestamp must be non-zero".into(),
+            ));
+        }
+        if context.network_time > 0 {
+            let max_ts = context
+                .network_time
+                .saturating_add(blvm_consensus::constants::MAX_FUTURE_BLOCK_TIME);
+            if block.header.timestamp > max_ts {
+                return Err(ProtocolError::Validation(
+                    "Block timestamp is too far in the future".into(),
+                ));
+            }
+        }
+        if context.median_time_past > 0 && block.header.timestamp <= context.median_time_past {
+            return Err(ProtocolError::Validation(
+                "Block timestamp is not after median time-past".into(),
+            ));
+        }
+        let merkle =
+            blvm_consensus::mining::calculate_merkle_root(&block.transactions).map_err(|e| {
+                ProtocolError::Validation(format!("Merkle root calculation failed: {e}").into())
+            })?;
+        if merkle != block.header.merkle_root {
+            return Err(ProtocolError::Validation(
+                "Invalid block merkle root".into(),
+            ));
+        }
+        match blvm_consensus::pow::check_proof_of_work(&block.header) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(ProtocolError::Validation(
+                "Block header does not meet proof of work".into(),
+            )),
+            Err(e) => Err(ProtocolError::Validation(
+                format!("Proof of work check failed: {e}").into(),
+            )),
+        }
     }
 
     /// Apply protocol-specific transaction validation

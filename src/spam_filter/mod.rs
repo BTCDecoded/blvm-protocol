@@ -917,11 +917,20 @@ impl SpamFilter {
         let mut input_total = 0u64;
         for input in &tx.inputs {
             if let Some(utxo) = utxo_set.get(&input.prevout) {
-                input_total += utxo.value as u64;
+                let Ok(value) = u64::try_from(utxo.value) else {
+                    return 0;
+                };
+                input_total = input_total.saturating_add(value);
             }
         }
 
-        let output_total: u64 = tx.outputs.iter().map(|out| out.value as u64).sum();
+        let mut output_total = 0u64;
+        for out in &tx.outputs {
+            let Ok(value) = u64::try_from(out.value) else {
+                return 0;
+            };
+            output_total = output_total.saturating_add(value);
+        }
         let fee = input_total.saturating_sub(output_total);
 
         // Fee rate in satoshis per vbyte

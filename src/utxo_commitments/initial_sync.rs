@@ -269,9 +269,7 @@ impl InitialSync {
         // Step 6: Per-UTXO proofs. An empty proof list is a failure, not a skip.
         #[cfg(feature = "utxo-proof-verification")]
         {
-            let commitment =
-                crate::utxo_commitments::peer_consensus::accept_commitment_proofs(&consensus)?;
-            return Ok(commitment);
+            crate::utxo_commitments::peer_consensus::accept_commitment_proofs(&consensus)?;
         }
 
         // Step 7: Download the set from one peer, recompute the root, and check
@@ -352,6 +350,10 @@ impl InitialSync {
         // Start with checkpoint UTXO set, or empty if not provided
         // Note: If empty, we cannot verify checkpoint commitment until we've built the full set
         let mut utxo_set: UtxoSet = checkpoint_utxo_set.unwrap_or_default();
+        let mut expected_prev = get_block_hash(checkpoint_height).await?;
+        let mut mtp_window: Vec<BlockHeader> = recent_headers
+            .map(|headers| headers.to_vec())
+            .unwrap_or_default();
 
         // Process blocks incrementally from checkpoint+1 to current tip
         for height in checkpoint_height + 1..=current_tip {
@@ -364,6 +366,26 @@ impl InitialSync {
                 .request_full_block(peer_id, block_hash)
                 .await?;
 
+            let computed_hash = compute_block_hash(&full_block.block.header);
+            if computed_hash != block_hash {
+                return Err(UtxoCommitmentError::VerificationFailed(format!(
+                    "Block hash mismatch at height {height}"
+                )));
+            }
+            if full_block.block.header.prev_block_hash != expected_prev {
+                return Err(UtxoCommitmentError::VerificationFailed(format!(
+                    "Block parent hash mismatch at height {height}"
+                )));
+            }
+            match blvm_consensus::pow::check_proof_of_work(&full_block.block.header) {
+                Ok(true) => {}
+                _ => {
+                    return Err(UtxoCommitmentError::VerificationFailed(format!(
+                        "Block at height {height} does not meet proof of work"
+                    )));
+                }
+            }
+
             // Verify block header height matches expected height
             if full_block.block.header.timestamp == 0 {
                 return Err(UtxoCommitmentError::VerificationFailed(format!(
@@ -371,7 +393,15 @@ impl InitialSync {
                 )));
             }
 
-            let context = self.block_validation_context(recent_headers, network_time, network);
+            let context = self.block_validation_context(
+                if mtp_window.is_empty() {
+                    None
+                } else {
+                    Some(mtp_window.as_slice())
+                },
+                network_time,
+                network,
+            );
             let (validation_result, new_utxo_set, _undo_log) = connect_block(
                 &full_block.block,
                 &full_block.witnesses,
@@ -416,6 +446,12 @@ impl InitialSync {
 
             // Update utxo_set for next iteration
             utxo_set = new_utxo_set;
+            expected_prev = block_hash;
+            mtp_window.push(full_block.block.header.clone());
+            if mtp_window.len() > blvm_consensus::bip113::MEDIAN_TIME_BLOCKS {
+                let drop = mtp_window.len() - blvm_consensus::bip113::MEDIAN_TIME_BLOCKS;
+                mtp_window.drain(0..drop);
+            }
         }
 
         Ok(())
@@ -724,20 +760,35 @@ async fn download_matching_set<C: UtxoCommitmentsNetworkClient>(
     let mut index = 0u32;
     let mut chunk_count = 1u32;
     while index < chunk_count {
-        let chunk = network_client
-            .request_utxo_chunk(
+        let chunk = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            network_client.request_utxo_chunk(
                 peer_id,
                 height,
                 block_hash,
                 index,
                 crate::utxo_commitments::network_integration::UTXO_COIN_CHUNK_LEN,
-            )
-            .await?;
+            ),
+        )
+        .await
+        .map_err(|_| {
+            UtxoCommitmentError::VerificationFailed("UTXO set chunk request timed out".to_string())
+        })??;
         if chunk.coins.len() as u32
             > crate::utxo_commitments::network_integration::UTXO_COIN_CHUNK_LEN
         {
             return Err(UtxoCommitmentError::VerificationFailed(
                 "UTXO set chunk is larger than the requested length".to_string(),
+            ));
+        }
+        if chunk.coins.is_empty() && commitment.utxo_count > 0 {
+            return Err(UtxoCommitmentError::VerificationFailed(
+                "UTXO set chunk is empty".to_string(),
+            ));
+        }
+        if chunk.chunk_index != index {
+            return Err(UtxoCommitmentError::VerificationFailed(
+                "UTXO set chunk index does not continue the download".to_string(),
             ));
         }
         if index == 0 {
@@ -746,13 +797,16 @@ async fn download_matching_set<C: UtxoCommitmentsNetworkClient>(
                     "UTXO set download reported no chunks".to_string(),
                 ));
             }
-            if u64::from(chunk.chunk_count) > commitment.utxo_count.max(1) {
+            let chunk_len =
+                u64::from(crate::utxo_commitments::network_integration::UTXO_COIN_CHUNK_LEN);
+            let max_chunks = commitment.utxo_count.div_ceil(chunk_len.max(1)).max(1);
+            if u64::from(chunk.chunk_count) > max_chunks {
                 return Err(UtxoCommitmentError::VerificationFailed(
                     "UTXO set chunk count exceeds the committed coin count".to_string(),
                 ));
             }
             chunk_count = chunk.chunk_count;
-        } else if chunk.chunk_count != chunk_count || chunk.chunk_index != index {
+        } else if chunk.chunk_count != chunk_count {
             return Err(UtxoCommitmentError::VerificationFailed(
                 "UTXO set chunk index does not continue the download".to_string(),
             ));
