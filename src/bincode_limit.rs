@@ -45,4 +45,18 @@ mod tests {
         let decoded: Sample = deserialize(&bytes).expect("fixint deserialize");
         assert_eq!(decoded, sample);
     }
+
+    #[test]
+    fn huge_tx_input_count_fails_without_reserving_the_claimed_length() {
+        // Fixint Transaction: version, then the input-sequence length.
+        let mut bogus = Vec::new();
+        bogus.extend_from_slice(&1u64.to_le_bytes());
+        bogus.extend_from_slice(&0x00ffffffffffffffu64.to_le_bytes());
+        let err = deserialize::<crate::Transaction>(&bogus).expect_err("huge input count");
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("Allocation error"),
+            "decode reserved the claimed input count: {msg}"
+        );
+    }
 }
