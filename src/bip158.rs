@@ -202,7 +202,7 @@ fn golomb_rice_decode(reader: &mut BitReader, p: u8) -> Option<u64> {
     let mut quotient = 0u64;
     loop {
         match reader.read_bit() {
-            Some(true) => quotient += 1,
+            Some(true) => quotient = quotient.checked_add(1)?,
             Some(false) => break,
             None => return None,
         }
@@ -212,7 +212,11 @@ fn golomb_rice_decode(reader: &mut BitReader, p: u8) -> Option<u64> {
     let remainder = reader.read_bits(p)?;
 
     // Reconstruct value: quotient * 2^P + remainder
-    Some((quotient << p) | remainder)
+    if p >= 64 || quotient > (u64::MAX >> p) {
+        return None;
+    }
+    let shifted = quotient << p;
+    shifted.checked_add(remainder)
 }
 
 /// Build a compact block filter from transaction data
@@ -255,8 +259,13 @@ pub fn build_block_filter_output_scripts<'a>(
     mut scripts: Vec<&'a [u8]>,
     previous_outpoint_scripts: &[&'a [u8]],
 ) -> Result<CompactBlockFilter, String> {
-    scripts.extend(previous_outpoint_scripts.iter().copied());
     scripts.retain(|script| !script.is_empty() && script.first() != Some(&0x6a));
+    scripts.extend(
+        previous_outpoint_scripts
+            .iter()
+            .copied()
+            .filter(|script| !script.is_empty()),
+    );
     scripts.sort_unstable();
     scripts.dedup();
     let n = scripts.len() as u64;
@@ -318,7 +327,10 @@ pub fn match_filter(block_hash: &[u8; 32], filter: &CompactBlockFilter, script: 
         let Some(diff) = golomb_rice_decode(&mut reader, BIP158_P) else {
             return false;
         };
-        current_value += diff;
+        let Some(next) = current_value.checked_add(diff) else {
+            return false;
+        };
+        current_value = next;
         if current_value == script_hash {
             found = true;
         }
@@ -353,6 +365,38 @@ mod tests {
         )
         .unwrap();
         assert_eq!(with_return.filter_data, filter.filter_data);
+
+        let spent_return = build_block_filter_output_scripts(
+            &BLOCK_HASH,
+            vec![script.as_slice()],
+            &[&[0x6a, 0x01]],
+        )
+        .unwrap();
+        assert_eq!(spent_return.num_elements, 2);
+        assert!(match_filter(&BLOCK_HASH, &spent_return, &[0x6a, 0x01]));
+    }
+
+    #[test]
+    fn overflowing_golomb_quotient_returns_none() {
+        let mut writer = BitWriter::new();
+        writer.write_bit(true);
+        writer.write_bit(true);
+        writer.write_bit(false);
+        for _ in 0..63 {
+            writer.write_bit(false);
+        }
+        let bits = writer.finish();
+        let mut reader = BitReader::new(&bits);
+        assert!(golomb_rice_decode(&mut reader, 63).is_none());
+    }
+
+    #[test]
+    fn malformed_filter_match_returns_false() {
+        let filter = CompactBlockFilter {
+            filter_data: Arc::new(vec![2, 0xff, 0xff, 0xff]),
+            num_elements: 2,
+        };
+        assert!(!match_filter(&BLOCK_HASH, &filter, b"\x51"));
     }
 
     #[test]

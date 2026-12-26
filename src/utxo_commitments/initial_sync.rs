@@ -39,6 +39,10 @@ pub struct InitialSync {
     panic_activation_height: Option<Option<u64>>,
     /// Optional BIP 325 signet challenge script override.
     signet_challenge: Option<Vec<u8>>,
+    /// Median-time lookup for BIP68/BIP112. Required for checkpoint-to-tip replay.
+    sequence_prev_mtp: Option<crate::block::SequencePrevMtp>,
+    /// Ancestor bits lookup for required-work checks. Required for replay.
+    difficulty_ancestor: Option<crate::block::DifficultyAncestor>,
 }
 
 impl InitialSync {
@@ -53,6 +57,8 @@ impl InitialSync {
             hashstone_activation_height: None,
             panic_activation_height: None,
             signet_challenge: None,
+            sequence_prev_mtp: None,
+            difficulty_ancestor: None,
         }
     }
 
@@ -71,6 +77,8 @@ impl InitialSync {
             hashstone_activation_height: None,
             panic_activation_height: None,
             signet_challenge: None,
+            sequence_prev_mtp: None,
+            difficulty_ancestor: None,
         }
     }
 
@@ -98,6 +106,18 @@ impl InitialSync {
     /// Override the BIP 325 signet challenge script for checkpoint-to-tip block validation.
     pub fn with_signet_challenge(mut self, script: Option<Vec<u8>>) -> Self {
         self.signet_challenge = script;
+        self
+    }
+
+    /// Install the median-time lookup used while replaying checkpoint-to-tip blocks.
+    pub fn with_sequence_prev_mtp(mut self, lookup: crate::block::SequencePrevMtp) -> Self {
+        self.sequence_prev_mtp = Some(lookup);
+        self
+    }
+
+    /// Install the ancestor-bits lookup used while replaying checkpoint-to-tip blocks.
+    pub fn with_difficulty_ancestor(mut self, lookup: crate::block::DifficultyAncestor) -> Self {
+        self.difficulty_ancestor = Some(lookup);
         self
     }
 
@@ -133,6 +153,8 @@ impl InitialSync {
             ctx = ctx.with_panic_activation(override_height);
         }
         ctx.signet_challenge = self.signet_challenge.clone();
+        ctx.sequence_prev_mtp = self.sequence_prev_mtp.clone();
+        ctx.difficulty_ancestor = self.difficulty_ancestor.clone();
         #[cfg(feature = "p2mr-delving")]
         if self.signet_challenge.as_deref() == Some(crate::shrincsnet::CHALLENGE.as_slice()) {
             ctx = ctx.with_p2mr_delving_activation(Some(
@@ -161,6 +183,8 @@ impl InitialSync {
             hashstone_activation_height: None,
             panic_activation_height: None,
             signet_challenge: None,
+            sequence_prev_mtp: None,
+            difficulty_ancestor: None,
         }
     }
 
@@ -174,6 +198,8 @@ impl InitialSync {
             hashstone_activation_height: None,
             panic_activation_height: None,
             signet_challenge: None,
+            sequence_prev_mtp: None,
+            difficulty_ancestor: None,
         }
     }
 
@@ -346,6 +372,13 @@ impl InitialSync {
         Fut: std::future::Future<Output = UtxoCommitmentResult<HashType>>,
     {
         use crate::block::connect_block;
+
+        if self.sequence_prev_mtp.is_none() || self.difficulty_ancestor.is_none() {
+            return Err(UtxoCommitmentError::VerificationFailed(
+                "checkpoint replay requires sequence_prev_mtp and difficulty_ancestor lookups"
+                    .to_string(),
+            ));
+        }
 
         // Start with checkpoint UTXO set, or empty if not provided
         // Note: If empty, we cannot verify checkpoint commitment until we've built the full set
@@ -977,5 +1010,444 @@ mod initial_sync_context_tests {
         let ctx = synced.block_validation_context(None, 0, crate::types::Network::Signet);
         assert!(!ctx.is_p2mr_delving_active(0));
         assert!(ctx.is_p2mr_delving_active(1));
+    }
+
+    struct UnusedClient;
+
+    impl crate::utxo_commitments::network_integration::UtxoCommitmentsNetworkClient for UnusedClient {
+        fn request_utxo_set(
+            &self,
+            _peer_id: &str,
+            _height: Natural,
+            _block_hash: HashType,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = UtxoCommitmentResult<UtxoCommitment>> + Send + '_>,
+        > {
+            Box::pin(async { unreachable!("lookup check runs first") })
+        }
+
+        fn request_utxo_chunk(
+            &self,
+            _peer_id: &str,
+            _height: Natural,
+            _block_hash: HashType,
+            _chunk_index: u32,
+            _chunk_size: u32,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = UtxoCommitmentResult<
+                            crate::utxo_commitments::network_integration::UtxoCoinChunk,
+                        >,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            Box::pin(async { unreachable!("lookup check runs first") })
+        }
+
+        fn request_filtered_block(
+            &self,
+            _peer_id: &str,
+            _block_hash: HashType,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = UtxoCommitmentResult<
+                            crate::utxo_commitments::network_integration::FilteredBlock,
+                        >,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            Box::pin(async { unreachable!("lookup check runs first") })
+        }
+
+        fn request_full_block(
+            &self,
+            _peer_id: &str,
+            _block_hash: HashType,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = UtxoCommitmentResult<
+                            crate::utxo_commitments::network_integration::FullBlock,
+                        >,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            Box::pin(async { unreachable!("lookup check runs first") })
+        }
+
+        fn get_peer_ids(&self) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn checkpoint_replay_fails_closed_without_lookups() {
+        let mut fut = std::pin::pin!(async {
+            let sync = InitialSync::from_config(
+                UtxoCommitmentsConfig::default(),
+                crate::types::Network::Regtest,
+            );
+            let mut tree = UtxoMerkleTree::new().unwrap();
+            sync.complete_sync_from_checkpoint(
+                &mut tree,
+                0,
+                1,
+                &UnusedClient,
+                |_height| async { Ok([0u8; 32]) },
+                "peer",
+                crate::types::Network::Regtest,
+                0,
+                None,
+                None,
+            )
+            .await
+        });
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(&waker);
+        let err = loop {
+            match fut.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(result) => break result.unwrap_err(),
+                std::task::Poll::Pending => std::thread::yield_now(),
+            }
+        };
+        assert!(
+            err.to_string()
+                .contains("sequence_prev_mtp and difficulty_ancestor"),
+            "{err}"
+        );
+    }
+
+    fn poll_ready<T>(fut: impl std::future::Future<Output = T>) -> T {
+        let mut fut = std::pin::pin!(fut);
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(&waker);
+        loop {
+            match fut.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(result) => return result,
+                std::task::Poll::Pending => std::thread::yield_now(),
+            }
+        }
+    }
+
+    fn coinbase_at(height: u64, value: i64) -> Transaction {
+        Transaction {
+            version: 1,
+            inputs: vec![blvm_consensus::types::TransactionInput {
+                prevout: OutPoint {
+                    hash: [0u8; 32],
+                    index: 0xffff_ffff,
+                },
+                script_sig: crate::bip_validation::encode_bip34_coinbase_script(height),
+                sequence: 0xffff_ffff,
+            }]
+            .into(),
+            outputs: vec![blvm_consensus::types::TransactionOutput {
+                value,
+                script_pubkey: vec![0x51],
+            }]
+            .into(),
+            lock_time: 0,
+        }
+    }
+
+    fn mine_regtest(
+        prev: HashType,
+        timestamp: u64,
+        transactions: Vec<Transaction>,
+        bits: u64,
+    ) -> blvm_consensus::types::Block {
+        let merkle_root = crate::mining::calculate_merkle_root(&transactions).expect("merkle");
+        let mut header = BlockHeader {
+            version: 4,
+            prev_block_hash: prev,
+            merkle_root,
+            timestamp,
+            bits,
+            nonce: 0,
+        };
+        while !crate::pow::check_proof_of_work(&header).unwrap_or(false) {
+            header.nonce = header.nonce.saturating_add(1);
+        }
+        blvm_consensus::types::Block {
+            header,
+            transactions: transactions.into_boxed_slice(),
+        }
+    }
+
+    fn header_time(height: u64) -> u64 {
+        if height == 0 {
+            1_700_000_000
+        } else {
+            1_700_010_000 + height
+        }
+    }
+
+    struct ChainClient {
+        block: blvm_consensus::types::Block,
+        hash: HashType,
+    }
+
+    impl crate::utxo_commitments::network_integration::UtxoCommitmentsNetworkClient for ChainClient {
+        fn request_utxo_set(
+            &self,
+            _peer_id: &str,
+            _height: Natural,
+            _block_hash: HashType,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = UtxoCommitmentResult<UtxoCommitment>> + Send + '_>,
+        > {
+            Box::pin(async { unreachable!("replay uses full blocks") })
+        }
+
+        fn request_utxo_chunk(
+            &self,
+            _peer_id: &str,
+            _height: Natural,
+            _block_hash: HashType,
+            _chunk_index: u32,
+            _chunk_size: u32,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = UtxoCommitmentResult<
+                            crate::utxo_commitments::network_integration::UtxoCoinChunk,
+                        >,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            Box::pin(async { unreachable!("replay uses full blocks") })
+        }
+
+        fn request_filtered_block(
+            &self,
+            _peer_id: &str,
+            _block_hash: HashType,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = UtxoCommitmentResult<
+                            crate::utxo_commitments::network_integration::FilteredBlock,
+                        >,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            Box::pin(async { unreachable!("replay uses full blocks") })
+        }
+
+        fn request_full_block(
+            &self,
+            _peer_id: &str,
+            block_hash: HashType,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = UtxoCommitmentResult<
+                            crate::utxo_commitments::network_integration::FullBlock,
+                        >,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            let block = self.block.clone();
+            let expected = self.hash;
+            Box::pin(async move {
+                if block_hash != expected {
+                    return Err(UtxoCommitmentError::VerificationFailed(
+                        "unknown block".to_string(),
+                    ));
+                }
+                let witnesses = block
+                    .transactions
+                    .iter()
+                    .map(|tx| tx.inputs.iter().map(|_| Vec::new()).collect())
+                    .collect();
+                Ok(crate::utxo_commitments::network_integration::FullBlock { block, witnesses })
+            })
+        }
+
+        fn get_peer_ids(&self) -> Vec<String> {
+            vec!["peer".to_string()]
+        }
+    }
+
+    fn csv_replay_fixture(
+        tip_bits: u64,
+    ) -> (
+        Vec<BlockHeader>,
+        Vec<HashType>,
+        blvm_consensus::types::Block,
+        UtxoSet,
+    ) {
+        let mut headers = Vec::new();
+        let mut hashes = Vec::new();
+        let mut prev = [0u8; 32];
+        for height in 0..=11 {
+            let block = mine_regtest(
+                prev,
+                header_time(height),
+                vec![coinbase_at(height, 5_000_000_000)],
+                0x207f_ffff,
+            );
+            prev = compute_block_hash(&block.header);
+            hashes.push(prev);
+            headers.push(block.header.clone());
+        }
+        let coin = OutPoint {
+            hash: [0x42; 32],
+            index: 0,
+        };
+        let spend = Transaction {
+            version: 2,
+            inputs: vec![blvm_consensus::types::TransactionInput {
+                prevout: coin.clone(),
+                script_sig: Vec::new(),
+                sequence: 0x0040_0000 | 1,
+            }]
+            .into(),
+            outputs: vec![blvm_consensus::types::TransactionOutput {
+                value: 49_000,
+                script_pubkey: vec![0x51],
+            }]
+            .into(),
+            lock_time: 0,
+        };
+        let tip = mine_regtest(
+            prev,
+            header_time(12),
+            vec![coinbase_at(12, 5_000_000_000 + 1_000), spend],
+            tip_bits,
+        );
+        hashes.push(compute_block_hash(&tip.header));
+        let mut utxos = UtxoSet::default();
+        utxos.insert(
+            coin,
+            std::sync::Arc::new(UTXO {
+                value: 50_000,
+                script_pubkey: vec![0x51].into(),
+                height: 1,
+                is_coinbase: false,
+            }),
+        );
+        (headers, hashes, tip, utxos)
+    }
+
+    fn lookups(
+        headers: Vec<BlockHeader>,
+    ) -> (
+        crate::block::SequencePrevMtp,
+        crate::block::DifficultyAncestor,
+    ) {
+        let mtp_headers = headers.clone();
+        let bits_headers = headers;
+        let sequence = std::sync::Arc::new(move |height: u64| {
+            let end = height as usize;
+            if end >= mtp_headers.len() {
+                return None;
+            }
+            let start = end.saturating_sub(10);
+            Some(crate::bip113::get_median_time_past(
+                &mtp_headers[start..=end],
+            ))
+        });
+        let difficulty = std::sync::Arc::new(move |height: u64| {
+            bits_headers
+                .get(height as usize)
+                .map(|header| (header.bits, header.timestamp))
+        });
+        (sequence, difficulty)
+    }
+
+    #[test]
+    fn checkpoint_replay_accepts_a_time_locked_spend_when_lookups_are_installed() {
+        let (headers, hashes, tip, utxos) = csv_replay_fixture(0x207f_ffff);
+        let (sequence, difficulty) = lookups(headers.clone());
+        let sync = InitialSync::from_config(
+            UtxoCommitmentsConfig::default(),
+            crate::types::Network::Regtest,
+        )
+        .with_sequence_prev_mtp(sequence)
+        .with_difficulty_ancestor(difficulty);
+        let mut tree = UtxoMerkleTree::from_utxo_set(&utxos).unwrap();
+        let client = ChainClient {
+            hash: hashes[12],
+            block: tip,
+        };
+        let hashes_for_lookup = hashes.clone();
+        poll_ready(sync.complete_sync_from_checkpoint(
+            &mut tree,
+            11,
+            12,
+            &client,
+            move |height| {
+                let hashes_for_lookup = hashes_for_lookup.clone();
+                async move {
+                    hashes_for_lookup
+                        .get(height as usize)
+                        .copied()
+                        .ok_or_else(|| {
+                            UtxoCommitmentError::VerificationFailed("missing hash".to_string())
+                        })
+                }
+            },
+            "peer",
+            crate::types::Network::Regtest,
+            2_000_000_000,
+            Some(&headers[1..=11]),
+            Some(utxos),
+        ))
+        .expect("CSV spend replays when MTP lookups are installed");
+    }
+
+    #[test]
+    fn checkpoint_replay_rejects_a_bits_mismatch_against_the_parent() {
+        let (headers, hashes, tip, utxos) = csv_replay_fixture(0x1e03_77ae);
+        let (sequence, difficulty) = lookups(headers.clone());
+        let sync = InitialSync::from_config(
+            UtxoCommitmentsConfig::default(),
+            crate::types::Network::Regtest,
+        )
+        .with_sequence_prev_mtp(sequence)
+        .with_difficulty_ancestor(difficulty);
+        let mut tree = UtxoMerkleTree::from_utxo_set(&utxos).unwrap();
+        let client = ChainClient {
+            hash: hashes[12],
+            block: tip,
+        };
+        let hashes_for_lookup = hashes.clone();
+        let err = poll_ready(sync.complete_sync_from_checkpoint(
+            &mut tree,
+            11,
+            12,
+            &client,
+            move |height| {
+                let hashes_for_lookup = hashes_for_lookup.clone();
+                async move {
+                    hashes_for_lookup
+                        .get(height as usize)
+                        .copied()
+                        .ok_or_else(|| {
+                            UtxoCommitmentError::VerificationFailed("missing hash".to_string())
+                        })
+                }
+            },
+            "peer",
+            crate::types::Network::Regtest,
+            2_000_000_000,
+            Some(&headers[1..=11]),
+            Some(utxos),
+        ))
+        .unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.contains("bits") || text.contains("proof of work") || text.contains("work"),
+            "{text}"
+        );
     }
 }

@@ -53,7 +53,7 @@ fn verify_sig(sig_bytes: &[u8], pubkey: &[u8], hash: &[u8; 32]) -> Result<(), Bi
         let _ = msg.set_b32(hash);
         ecdsa_sig_verify(&sigr, &sigs, &pk, &msg)
     } else {
-        verify_ecdsa_direct(sig_bytes, pubkey, hash, false, false)
+        verify_ecdsa_direct(sig_bytes, pubkey, hash, true, true)
             .ok_or_else(|| Bip70Error::SignatureError("Signature parse error".to_string()))?
     };
     if valid {
@@ -71,7 +71,16 @@ fn payment_request_signing_hash(
 ) -> Result<[u8; 32], Bip70Error> {
     let mut serialized =
         bincode::serialize(details).map_err(|e| Bip70Error::SerializationError(e.to_string()))?;
-    let refunds = bincode::serialize(authorized_refunds)
+    // Bind unsigned refund outputs. Hashing the signed refunds would require
+    // the request signature before the refund signatures that themselves bind
+    // to that request hash.
+    let unsigned_refunds: Option<Vec<PaymentOutput>> = authorized_refunds.as_ref().map(|refunds| {
+        refunds
+            .iter()
+            .map(|signed| signed.address.clone())
+            .collect()
+    });
+    let refunds = bincode::serialize(&unsigned_refunds)
         .map_err(|e| Bip70Error::SerializationError(e.to_string()))?;
     serialized.extend_from_slice(&refunds);
     Ok(Sha256::digest(&serialized).into())
@@ -863,6 +872,76 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn authorized_refund_payment_returns_an_ack() {
+        let key = [11u8; 32];
+        let pay_out = PaymentOutput {
+            script: vec![0x51],
+            amount: Some(1000),
+        };
+        let refund = PaymentOutput {
+            script: vec![0x52],
+            amount: Some(5),
+        };
+        let mut request = PaymentRequest::new("main".to_string(), vec![pay_out], 10);
+        request = request.with_authorized_refund(SignedRefundAddress {
+            address: refund.clone(),
+            signature: Vec::new(),
+        });
+        let signed = PaymentProtocolServer::sign_refund_address_for_request(
+            refund.clone(),
+            &key,
+            Some(&request),
+        )
+        .unwrap();
+        request.authorized_refund_addresses = Some(vec![signed]);
+        request.sign(&key).unwrap();
+        let mut payment = Payment::new(vec![pay_tx(1, 1000)]);
+        payment.refund_to = Some(vec![refund]);
+        let ack = PaymentProtocolServer::process_payment(&payment, &request, Some(&key)).unwrap();
+        assert_eq!(ack.memo.as_deref(), Some("Payment received"));
+    }
+
+    #[test]
+    fn high_s_der_payment_signature_fails_and_low_s_passes() {
+        use blvm_secp256k1::ecdsa::{
+            ecdsa_sig_parse_compact, ecdsa_sig_serialize_der, ecdsa_sign_compact_rfc6979,
+        };
+        use blvm_secp256k1::scalar::Scalar;
+
+        let key = [12u8; 32];
+        let mut request = PaymentRequest::new(
+            "main".to_string(),
+            vec![PaymentOutput {
+                script: vec![0x51],
+                amount: Some(1000),
+            }],
+            10,
+        );
+        request.sign(&key).unwrap();
+        let hash = payment_request_signing_hash(
+            &request.payment_details,
+            &request.authorized_refund_addresses,
+        )
+        .unwrap();
+        let compact = ecdsa_sign_compact_rfc6979(&hash, &key).unwrap();
+        let (r, s) = ecdsa_sig_parse_compact(&compact).unwrap();
+        request.signature = Some(ecdsa_sig_serialize_der(&r, &s));
+        assert!(request.verify_signature().is_ok());
+
+        let mut high_s = Scalar::zero();
+        high_s.negate(&s);
+        request.signature = Some(ecdsa_sig_serialize_der(&r, &high_s));
+        assert!(request.verify_signature().is_err());
+
+        let mut padded = ecdsa_sig_serialize_der(&r, &s);
+        padded.insert(4, 0);
+        padded[3] = padded[3].saturating_add(1);
+        padded[1] = padded[1].saturating_add(1);
+        request.signature = Some(padded);
+        assert!(request.verify_signature().is_err());
     }
 
     fn pay_tx(prev: u8, value: i64) -> Vec<u8> {
