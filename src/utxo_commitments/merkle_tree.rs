@@ -120,6 +120,18 @@ impl UtxoMerkleTree {
                 "duplicate UTXO insert".to_string(),
             ));
         }
+        if utxo.value < 0 {
+            return Err(UtxoCommitmentError::InvalidUtxo(
+                "negative UTXO value".to_string(),
+            ));
+        }
+        let add = utxo.value as u64;
+        let new_supply = self.total_supply.checked_add(add).ok_or_else(|| {
+            UtxoCommitmentError::MerkleTreeError("Total supply overflow".to_string())
+        })?;
+        let new_count = self.utxo_count.checked_add(1).ok_or_else(|| {
+            UtxoCommitmentError::MerkleTreeError("UTXO count overflow".to_string())
+        })?;
         // Hash the OutPoint to get a key
         let key = self.hash_outpoint(&outpoint);
 
@@ -133,17 +145,9 @@ impl UtxoMerkleTree {
             .update(key, utxo_value)
             .map_err(|e| UtxoCommitmentError::MerkleTreeError(format!("Update failed: {e:?}")))?;
 
-        // Update tracking with checked arithmetic
         let old_supply = self.total_supply;
-        self.total_supply = self
-            .total_supply
-            .checked_add(utxo.value as u64)
-            .ok_or_else(|| {
-                UtxoCommitmentError::MerkleTreeError("Total supply overflow".to_string())
-            })?;
-        self.utxo_count = self.utxo_count.checked_add(1).ok_or_else(|| {
-            UtxoCommitmentError::MerkleTreeError("UTXO count overflow".to_string())
-        })?;
+        self.total_supply = new_supply;
+        self.utxo_count = new_count;
 
         // Runtime assertion: Supply must increase
         debug_assert!(
@@ -161,11 +165,24 @@ impl UtxoMerkleTree {
 
     /// Remove a UTXO from the tree (by updating with zero value)
     pub fn remove(&mut self, outpoint: &OutPoint, utxo: &UTXO) -> UtxoCommitmentResult<Hash> {
-        if self.get(outpoint)?.is_none() {
+        let Some(stored) = self.get(outpoint)? else {
             return Err(UtxoCommitmentError::MerkleTreeError(
                 "missing UTXO remove".to_string(),
             ));
+        };
+        let _ = utxo;
+        if stored.value < 0 {
+            return Err(UtxoCommitmentError::InvalidUtxo(
+                "negative UTXO value".to_string(),
+            ));
         }
+        let sub = stored.value as u64;
+        let new_supply = self.total_supply.checked_sub(sub).ok_or_else(|| {
+            UtxoCommitmentError::MerkleTreeError("Total supply underflow".to_string())
+        })?;
+        let new_count = self.utxo_count.checked_sub(1).ok_or_else(|| {
+            UtxoCommitmentError::MerkleTreeError("UTXO count underflow".to_string())
+        })?;
         // Hash the OutPoint to get a key
         let key = self.hash_outpoint(outpoint);
 
@@ -178,12 +195,11 @@ impl UtxoMerkleTree {
             .update(key, zero_value)
             .map_err(|e| UtxoCommitmentError::MerkleTreeError(format!("Remove failed: {e:?}")))?;
 
-        // Update tracking with checked arithmetic
         let old_supply = self.total_supply;
         let old_count = self.utxo_count;
 
-        self.total_supply = self.total_supply.saturating_sub(utxo.value as u64);
-        self.utxo_count = self.utxo_count.saturating_sub(1);
+        self.total_supply = new_supply;
+        self.utxo_count = new_count;
 
         // Runtime assertion: Supply must decrease (or saturate at 0)
         debug_assert!(
@@ -693,6 +709,35 @@ pub struct UtxoMerkleTree;
 impl UtxoMerkleTree {
     pub fn new() -> Result<Self, String> {
         Err("UTXO commitments feature not enabled".to_string())
+    }
+}
+
+#[cfg(all(test, feature = "utxo-commitments"))]
+mod insert_remove_tests {
+    use super::UtxoMerkleTree;
+    use blvm_consensus::types::{OutPoint, UTXO};
+
+    fn utxo(value: i64) -> UTXO {
+        UTXO {
+            value,
+            script_pubkey: vec![0x51].into(),
+            height: 1,
+            is_coinbase: false,
+        }
+    }
+
+    #[test]
+    fn negative_insert_leaves_the_tree_unchanged() {
+        let mut tree = UtxoMerkleTree::new().unwrap();
+        let root = tree.root();
+        let outpoint = OutPoint {
+            hash: [1u8; 32],
+            index: 0,
+        };
+        assert!(tree.insert(outpoint, utxo(-1)).is_err());
+        assert_eq!(tree.root(), root);
+        assert_eq!(tree.total_supply(), 0);
+        assert_eq!(tree.utxo_count(), 0);
     }
 }
 

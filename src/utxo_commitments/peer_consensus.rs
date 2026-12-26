@@ -316,8 +316,8 @@ impl PeerConsensus {
                 "Lower median value ({lower}) must be <= upper ({upper})"
             );
 
-            // Use checked arithmetic to prevent overflow
-            (lower + upper) / 2
+            // Average without overflowing the sum of two tips.
+            lower + (upper - lower) / 2
         } else {
             // Odd number: middle value
             sorted_tips[sorted_tips.len() / 2]
@@ -683,6 +683,20 @@ impl PeerConsensus {
     ) -> UtxoCommitmentResult<bool> {
         // Use sequential verification as fallback
         self.verify_utxo_proofs(consensus, utxos_to_verify)
+    }
+}
+
+#[cfg(all(test, feature = "utxo-commitments"))]
+mod checkpoint_median_tests {
+    use super::*;
+
+    #[test]
+    fn even_median_near_u64_max_does_not_overflow() {
+        let mut config = ConsensusConfig::default();
+        config.safety_margin = 0;
+        let consensus = PeerConsensus::new(config);
+        let height = consensus.determine_checkpoint_height(vec![u64::MAX - 1, u64::MAX]);
+        assert_eq!(height, u64::MAX - 1);
     }
 }
 
