@@ -521,3 +521,134 @@ fn test_panic_activation_propagation() {
     assert!(active_ctx.is_panic_active(250));
     assert!(!active_ctx.is_hashcover_active(250));
 }
+
+/// Regtest block at height 20 whose spend carries a one-unit time-based relative lock.
+fn time_locked_fixture(mtp: u64) -> (Block, Vec<Vec<segwit::Witness>>, UtxoSet) {
+    let prevout = OutPoint {
+        hash: [0x42; 32],
+        index: 0,
+    };
+    let mut utxos = UtxoSet::default();
+    utxos.insert(
+        prevout,
+        std::sync::Arc::new(blvm_consensus::UTXO {
+            value: 10_000,
+            script_pubkey: vec![0x51].into(),
+            height: 5,
+            is_coinbase: false,
+        }),
+    );
+    let tx = |prevout, script_sig: Vec<u8>, sequence, value| Transaction {
+        version: 2,
+        inputs: blvm_consensus::tx_inputs![TransactionInput {
+            prevout,
+            script_sig,
+            sequence,
+        }],
+        outputs: blvm_consensus::tx_outputs![TransactionOutput {
+            value,
+            script_pubkey: vec![0x51],
+        }],
+        lock_time: 0,
+    };
+    let txs = vec![
+        tx(
+            OutPoint {
+                hash: [0; 32],
+                index: 0xffff_ffff,
+            },
+            blvm_consensus::bip_validation::encode_bip34_coinbase_script(20),
+            0xffff_ffff,
+            5_000_000_000,
+        ),
+        tx(prevout, vec![0x51], 0x0040_0000 | 1, 9_000),
+    ];
+    let block = Block {
+        header: mine_regtest(BlockHeader {
+            version: 4,
+            prev_block_hash: [1; 32],
+            merkle_root: blvm_consensus::mining::calculate_merkle_root(&txs).unwrap(),
+            timestamp: mtp + 1,
+            bits: 0x207f_ffff,
+            nonce: 0,
+        }),
+        transactions: txs.into_boxed_slice(),
+    };
+    (block, vec![vec![Vec::new()], vec![Vec::new()]], utxos)
+}
+
+fn connect_time_locked(
+    mtp: u64,
+    context_mtp: u64,
+    bits: u64,
+    coin_mtp: u64,
+) -> Result<ValidationResult> {
+    let engine = BitcoinProtocolEngine::new(ProtocolVersion::Regtest).unwrap();
+    let (block, witnesses, utxos) = time_locked_fixture(mtp);
+    let mut context =
+        validation::ProtocolValidationContext::new(ProtocolVersion::Regtest, 20).unwrap();
+    context.network_time = mtp + 600;
+    context.median_time_past = context_mtp;
+    let mut parent = block.header.clone();
+    parent.timestamp = mtp;
+    let headers = [parent];
+    let (result, _) = engine.validate_and_connect_block_strict(
+        &block,
+        &witnesses,
+        &utxos,
+        20,
+        Some(&headers),
+        &context,
+        std::sync::Arc::new(move |_| Some((bits, mtp))),
+        std::sync::Arc::new(move |h| (h == 4).then_some(coin_mtp)),
+    )?;
+    Ok(result)
+}
+
+#[test]
+fn strict_connect_accepts_elapsed_time_relative_lock() {
+    let mtp = 1_700_000_000;
+    for context_mtp in [mtp, 0] {
+        let result = connect_time_locked(mtp, context_mtp, 0x207f_ffff, mtp - 1_000).unwrap();
+        assert_eq!(result, ValidationResult::Valid);
+    }
+}
+
+#[test]
+fn strict_connect_enforces_both_lookups() {
+    let mtp = 1_700_000_000;
+    let early = connect_time_locked(mtp, mtp, 0x207f_ffff, mtp).unwrap();
+    assert!(
+        matches!(&early, ValidationResult::Invalid(r) if r.contains("not satisfied")),
+        "{early:?}"
+    );
+    let bits = connect_time_locked(mtp, mtp, 0x1d00_ffff, mtp - 1_000).unwrap();
+    assert!(
+        matches!(&bits, ValidationResult::Invalid(r) if r.contains("required work")),
+        "{bits:?}"
+    );
+}
+
+#[test]
+fn strict_connect_refuses_missing_median_time() {
+    let engine = BitcoinProtocolEngine::new(ProtocolVersion::Regtest).unwrap();
+    let mtp = 1_700_000_000;
+    let (block, witnesses, utxos) = time_locked_fixture(mtp);
+    let mut context =
+        validation::ProtocolValidationContext::new(ProtocolVersion::Regtest, 20).unwrap();
+    context.network_time = mtp + 600;
+    context.median_time_past = 0;
+    let err = engine
+        .validate_and_connect_block_strict(
+            &block,
+            &witnesses,
+            &utxos,
+            20,
+            None,
+            &context,
+            std::sync::Arc::new(move |_| Some((0x207f_ffff, mtp))),
+            std::sync::Arc::new(move |_| Some(mtp - 1_000)),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("median_time_past"), "{err}");
+}
