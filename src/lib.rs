@@ -474,6 +474,20 @@ impl BitcoinProtocolEngine {
         self.apply_engine_activation_overrides(ctx)
     }
 
+    /// Build a strict consensus [`block::BlockValidationContext`] with the same overrides
+    /// as [`Self::connect_block_validation_context`].
+    ///
+    /// The engine supplies the network and the signet challenge, replacing the values in
+    /// `inputs`.
+    pub fn strict_connect_block_validation_context(
+        &self,
+        mut inputs: block::StrictConnectInputs,
+    ) -> Result<block::BlockValidationContext> {
+        inputs.network = self.protocol_version.consensus_network();
+        let ctx = block::BlockValidationContext::strict(inputs)?;
+        Ok(self.apply_engine_activation_overrides(ctx))
+    }
+
     /// Validate a block using this protocol's rules.
     ///
     /// **Deprecated**: this API builds empty witness vectors for every input and passes
@@ -667,6 +681,73 @@ impl BitcoinProtocolEngine {
             &consensus_ctx,
         )?;
 
+        Ok((result, new_utxo_set))
+    }
+
+    /// [`Self::validate_and_connect_block`] with both chain lookups required.
+    ///
+    /// The consensus context comes from [`block::BlockValidationContext::strict`], so the
+    /// time, required-bits, and relative-lock checks all run. `difficulty_ancestor` maps a
+    /// height to that header's compact bits and timestamp. `sequence_prev_mtp` maps a height
+    /// to that block's median time.
+    ///
+    /// Time comes from `context` as in [`Self::validate_and_connect_block_with_difficulty`]:
+    /// a zero `network_time` uses the wall clock, and a zero `median_time_past` uses
+    /// `recent_headers`. BIP30 always runs. The caller still checks the parent hash.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the strict context cannot be built, for example when no
+    /// median time is available above height 0.
+    #[allow(clippy::too_many_arguments)]
+    pub fn validate_and_connect_block_strict(
+        &self,
+        block: &Block,
+        witnesses: &[Vec<segwit::Witness>],
+        utxos: &UtxoSet,
+        height: u64,
+        recent_headers: Option<&[BlockHeader]>,
+        context: &validation::ProtocolValidationContext,
+        difficulty_ancestor: block::DifficultyAncestor,
+        sequence_prev_mtp: block::SequencePrevMtp,
+    ) -> Result<(ValidationResult, UtxoSet)> {
+        let network_time = if context.network_time > 0 {
+            context.network_time
+        } else {
+            crate::time::current_timestamp()
+        };
+        let median_time_past = if context.median_time_past > 0 {
+            context.median_time_past
+        } else {
+            recent_headers.map_or(0, crate::bip113::get_median_time_past)
+        };
+        let consensus_ctx =
+            self.strict_connect_block_validation_context(block::StrictConnectInputs {
+                height,
+                network: self.protocol_version.consensus_network(),
+                network_time,
+                median_time_past,
+                difficulty_ancestor,
+                sequence_prev_mtp,
+                bip34_hash_matches: false,
+                signet_challenge: None,
+                bip54_activation_override: None,
+                bip54_boundary: None,
+            })?;
+
+        let protocol_result = self
+            .validate_block_with_protocol_and_witnesses(block, witnesses, utxos, height, context)?;
+        if !matches!(protocol_result, ValidationResult::Valid) {
+            return Ok((protocol_result, utxos.clone()));
+        }
+
+        let (result, new_utxo_set, _undo_log) = blvm_consensus::block::connect_block(
+            block,
+            witnesses,
+            utxos.clone(),
+            height,
+            &consensus_ctx,
+        )?;
         Ok((result, new_utxo_set))
     }
 
