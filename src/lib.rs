@@ -758,6 +758,10 @@ impl BitcoinProtocolEngine {
     /// invent time. `context.network_time == 0` is an error. Above height 0,
     /// `context.median_time_past == 0` is an error. `bip54_boundary` is passed
     /// through to [`block::BlockValidationContext::strict`].
+    ///
+    /// `bip34_hash_matches` stays false. Use
+    /// [`Self::validate_and_connect_block_strict_with_undo_bip34`] when the
+    /// caller has seen the known height-in-coinbase activation block.
     #[allow(clippy::too_many_arguments)]
     pub fn validate_and_connect_block_strict_with_undo(
         &self,
@@ -770,6 +774,40 @@ impl BitcoinProtocolEngine {
         sequence_prev_mtp: block::SequencePrevMtp,
         bip54_boundary: Option<Bip54BoundaryTimestamps>,
         bip54_activation_override: Option<u64>,
+    ) -> Result<(ValidationResult, UtxoSet, BlockUndoLog)> {
+        self.validate_and_connect_block_strict_with_undo_bip34(
+            block,
+            witnesses,
+            utxos,
+            height,
+            context,
+            difficulty_ancestor,
+            sequence_prev_mtp,
+            bip54_boundary,
+            bip54_activation_override,
+            false,
+        )
+    }
+
+    /// Strict undo connect that carries `bip34_hash_matches` into consensus.
+    ///
+    /// After the known BIP34 activation block, a true flag lets consensus skip
+    /// the BIP30 lookup until height `1_983_702` on mainnet and testnet3.
+    /// The flag is ignored as a skip on regtest, signet, and testnet4.
+    /// `signet_challenge` stays `None`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn validate_and_connect_block_strict_with_undo_bip34(
+        &self,
+        block: &Block,
+        witnesses: &[Vec<segwit::Witness>],
+        utxos: &UtxoSet,
+        height: u64,
+        context: &validation::ProtocolValidationContext,
+        difficulty_ancestor: block::DifficultyAncestor,
+        sequence_prev_mtp: block::SequencePrevMtp,
+        bip54_boundary: Option<Bip54BoundaryTimestamps>,
+        bip54_activation_override: Option<u64>,
+        bip34_hash_matches: bool,
     ) -> Result<(ValidationResult, UtxoSet, BlockUndoLog)> {
         if context.network_time == 0 {
             return Err(ProtocolError::Validation(
@@ -790,7 +828,7 @@ impl BitcoinProtocolEngine {
                 median_time_past: context.median_time_past,
                 difficulty_ancestor,
                 sequence_prev_mtp,
-                bip34_hash_matches: false,
+                bip34_hash_matches,
                 signet_challenge: None,
                 bip54_activation_override,
                 bip54_boundary,
