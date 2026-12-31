@@ -41,21 +41,20 @@ fn sign_compact(hash: &[u8; 32], seckey: &[u8; 32]) -> Result<Vec<u8>, Bip70Erro
 
 /// Verify compact (64-byte) or DER signature against `hash` and `pubkey`.
 fn verify_sig(sig_bytes: &[u8], pubkey: &[u8], hash: &[u8; 32]) -> Result<(), Bip70Error> {
-    let valid = if sig_bytes.len() == 64 {
-        let compact: &[u8; 64] = sig_bytes
-            .try_into()
-            .map_err(|_| Bip70Error::SignatureError("Invalid signature length".to_string()))?;
-        let (sigr, sigs) = ecdsa_sig_parse_compact(compact)
-            .ok_or_else(|| Bip70Error::SignatureError("Invalid compact signature".to_string()))?;
-        let pk = ge_from_pubkey_bytes(pubkey)
-            .ok_or_else(|| Bip70Error::SignatureError("Invalid public key".to_string()))?;
+    if sig_bytes.len() == 64
+        && let Ok(compact) = <&[u8; 64]>::try_from(sig_bytes)
+        && let Some((sigr, sigs)) = ecdsa_sig_parse_compact(compact)
+        && let Some(pk) = ge_from_pubkey_bytes(pubkey)
+    {
         let mut msg = Scalar::zero();
         let _ = msg.set_b32(hash);
-        ecdsa_sig_verify(&sigr, &sigs, &pk, &msg)
-    } else {
-        verify_ecdsa_direct(sig_bytes, pubkey, hash, true, true)
-            .ok_or_else(|| Bip70Error::SignatureError("Signature parse error".to_string()))?
-    };
+        if ecdsa_sig_verify(&sigr, &sigs, &pk, &msg) {
+            return Ok(());
+        }
+    }
+    // A 64-byte DER signature can fail compact parse or compact verify.
+    let valid = verify_ecdsa_direct(sig_bytes, pubkey, hash, true, true)
+        .ok_or_else(|| Bip70Error::SignatureError("Signature parse error".to_string()))?;
     if valid {
         Ok(())
     } else {
@@ -587,8 +586,20 @@ impl PaymentProtocolServer {
         let mut seen_txids = std::collections::HashSet::new();
         let mut seen_prevouts = std::collections::HashSet::new();
         for tx_bytes in &payment.transactions {
-            let (tx, _) = crate::wire::deserialize_tx_with_witness(tx_bytes)
-                .map_err(|e| Bip70Error::SerializationError(format!("Invalid transaction: {e}")))?;
+            let (tx, _, consumed) = crate::serialization::deserialize_transaction_with_witness(
+                tx_bytes,
+            )
+            .map_err(|e| Bip70Error::SerializationError(format!("Invalid transaction: {e}")))?;
+            if consumed != tx_bytes.len() {
+                return Err(Bip70Error::SerializationError(
+                    "Payment transaction has trailing bytes".to_string(),
+                ));
+            }
+            if tx.inputs.is_empty() {
+                return Err(Bip70Error::ValidationError(
+                    "Payment transaction has no inputs".to_string(),
+                ));
+            }
             let txid = blvm_consensus::block::calculate_tx_id(&tx);
             if !seen_txids.insert(txid) {
                 return Err(Bip70Error::ValidationError(
@@ -617,7 +628,12 @@ impl PaymentProtocolServer {
         }
 
         let mut used = vec![false; all_outputs.len()];
-        for requested_output in &original_request.payment_details.outputs {
+        let mut request_order: Vec<usize> =
+            (0..original_request.payment_details.outputs.len()).collect();
+        request_order
+            .sort_by_key(|&i| original_request.payment_details.outputs[i].amount.is_none());
+        for requested_index in request_order {
+            let requested_output = &original_request.payment_details.outputs[requested_index];
             let found = all_outputs.iter().enumerate().find(|(i, output)| {
                 !used[*i]
                     && output.script == requested_output.script
@@ -1074,5 +1090,133 @@ mod tests {
         };
         let payment = Payment::new(vec![crate::wire::serialize_tx(&tx).unwrap()]);
         PaymentProtocolServer::process_payment(&payment, &request, Some(&key)).unwrap();
+    }
+
+    #[test]
+    fn payment_signature_accepts_compact_or_der() {
+        use blvm_secp256k1::ecdsa::{
+            ecdsa_sig_parse_compact, ecdsa_sig_serialize_der, ecdsa_sign_compact_rfc6979,
+        };
+
+        let key = [12u8; 32];
+        let mut request = PaymentRequest::new(
+            "main".to_string(),
+            vec![PaymentOutput {
+                script: vec![0x51],
+                amount: Some(1000),
+            }],
+            10,
+        );
+        request.sign(&key).unwrap();
+        assert_eq!(request.signature.as_ref().unwrap().len(), 64);
+        assert!(request.verify_signature().is_ok());
+
+        let hash = payment_request_signing_hash(
+            &request.payment_details,
+            &request.authorized_refund_addresses,
+        )
+        .unwrap();
+        let compact = ecdsa_sign_compact_rfc6979(&hash, &key).unwrap();
+        let (r, s) = ecdsa_sig_parse_compact(&compact).unwrap();
+        let der = ecdsa_sig_serialize_der(&r, &s);
+        request.signature = Some(der.clone());
+        assert!(request.verify_signature().is_ok());
+
+        // A 64-byte DER encoding is rare, but the verifier must still try DER
+        // after a compact parse or compact verify fails.
+        if der.len() == 64 {
+            request.signature = Some(der);
+            assert!(request.verify_signature().is_ok());
+        } else {
+            let mut sixty_four = vec![0x30; 64];
+            sixty_four[1] = 0x3e;
+            request.signature = Some(sixty_four);
+            assert!(request.verify_signature().is_err());
+        }
+    }
+
+    #[test]
+    fn payment_rejects_trailing_bytes_and_zero_input_transactions() {
+        let key = [4u8; 32];
+        let mut request = PaymentRequest::new(
+            "main".to_string(),
+            vec![PaymentOutput {
+                script: vec![0x51],
+                amount: Some(1000),
+            }],
+            10,
+        );
+        request.sign(&key).unwrap();
+
+        let mut trailing = pay_tx(1, 1000);
+        trailing.push(0x00);
+        let payment = Payment::new(vec![trailing]);
+        assert!(PaymentProtocolServer::process_payment(&payment, &request, Some(&key)).is_err());
+
+        let empty = crate::Transaction {
+            version: 1,
+            inputs: vec![].into(),
+            outputs: vec![crate::TransactionOutput {
+                value: 1000,
+                script_pubkey: vec![0x51],
+            }]
+            .into(),
+            lock_time: 0,
+        };
+        let payment = Payment::new(vec![crate::wire::serialize_tx(&empty).unwrap()]);
+        assert!(PaymentProtocolServer::process_payment(&payment, &request, Some(&key)).is_err());
+    }
+
+    #[test]
+    fn exact_amount_is_matched_before_an_amountless_output() {
+        let key = [5u8; 32];
+        let mut request = PaymentRequest::new(
+            "main".to_string(),
+            vec![
+                PaymentOutput {
+                    script: vec![0x51],
+                    amount: None,
+                },
+                PaymentOutput {
+                    script: vec![0x51],
+                    amount: Some(1000),
+                },
+            ],
+            10,
+        );
+        request.sign(&key).unwrap();
+        let tx = crate::Transaction {
+            version: 1,
+            inputs: vec![crate::TransactionInput {
+                prevout: crate::OutPoint {
+                    hash: [1u8; 32],
+                    index: 0,
+                },
+                script_sig: Vec::new(),
+                sequence: 0xffff_ffff,
+            }]
+            .into(),
+            outputs: vec![
+                crate::TransactionOutput {
+                    value: 1000,
+                    script_pubkey: vec![0x51],
+                },
+                crate::TransactionOutput {
+                    value: 500,
+                    script_pubkey: vec![0x51],
+                },
+            ]
+            .into(),
+            lock_time: 0,
+        };
+        let payment = Payment::new(vec![crate::wire::serialize_tx(&tx).unwrap()]);
+        PaymentProtocolServer::process_payment(&payment, &request, Some(&key)).unwrap();
+    }
+
+    #[test]
+    fn shared_decoder_still_accepts_trailing_bytes_that_payment_rejects() {
+        let mut trailing = pay_tx(9, 1000);
+        trailing.push(0x00);
+        assert!(crate::wire::deserialize_tx(&trailing).is_ok());
     }
 }

@@ -261,7 +261,12 @@ impl InitialSync {
         };
 
         // Get checkpoint block hash from header chain (unchanged)
-        if checkpoint_height as usize >= header_chain.len() {
+        let checkpoint_index = usize::try_from(checkpoint_height).map_err(|_| {
+            UtxoCommitmentError::VerificationFailed(format!(
+                "Checkpoint height {checkpoint_height} does not fit in usize"
+            ))
+        })?;
+        if checkpoint_index >= header_chain.len() {
             return Err(UtxoCommitmentError::VerificationFailed(format!(
                 "Checkpoint height {} exceeds header chain length {}",
                 checkpoint_height,
@@ -269,7 +274,7 @@ impl InitialSync {
             )));
         }
 
-        let checkpoint_header = &header_chain[checkpoint_height as usize];
+        let checkpoint_header = &header_chain[checkpoint_index];
         let checkpoint_hash = compute_block_hash(checkpoint_header);
 
         // Step 3: Request UTXO sets from diverse peers via the network client
@@ -292,10 +297,12 @@ impl InitialSync {
         self.peer_consensus
             .verify_consensus_commitment(&consensus, header_chain)?;
 
-        // Step 6: Per-UTXO proofs. An empty proof list is a failure, not a skip.
+        // Step 6: Per-UTXO proofs. An empty proof list falls through to download.
         #[cfg(feature = "utxo-proof-verification")]
         {
-            crate::utxo_commitments::peer_consensus::accept_commitment_proofs(&consensus)?;
+            if !consensus.proofs.is_empty() {
+                crate::utxo_commitments::peer_consensus::accept_commitment_proofs(&consensus)?;
+            }
         }
 
         // Step 7: Download the set from one peer, recompute the root, and check
@@ -312,6 +319,8 @@ impl InitialSync {
                 checkpoint_hash,
                 &consensus.commitment,
                 self.verification_level,
+                self.peer_consensus.config.request_timeout,
+                self.peer_consensus.network(),
             )
             .await
             {
@@ -379,6 +388,16 @@ impl InitialSync {
                     .to_string(),
             ));
         }
+        if current_tip < checkpoint_height {
+            return Err(UtxoCommitmentError::VerificationFailed(format!(
+                "current tip {current_tip} is below checkpoint height {checkpoint_height}"
+            )));
+        }
+        let start_height = checkpoint_height.checked_add(1).ok_or_else(|| {
+            UtxoCommitmentError::VerificationFailed(
+                "checkpoint height overflow while starting replay".to_string(),
+            )
+        })?;
 
         // Start with checkpoint UTXO set, or empty if not provided
         // Note: If empty, we cannot verify checkpoint commitment until we've built the full set
@@ -389,7 +408,7 @@ impl InitialSync {
             .unwrap_or_default();
 
         // Process blocks incrementally from checkpoint+1 to current tip
-        for height in checkpoint_height + 1..=current_tip {
+        for height in start_height..=current_tip {
             // Get block hash for this height
             let block_hash = get_block_hash(height).await?;
 
@@ -781,6 +800,7 @@ fn compute_block_hash(header: &BlockHeader) -> HashType {
     blvm_consensus::block::block_header_hash(header)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn download_matching_set<C: UtxoCommitmentsNetworkClient>(
     network_client: &C,
     peer_id: &str,
@@ -788,13 +808,15 @@ async fn download_matching_set<C: UtxoCommitmentsNetworkClient>(
     block_hash: HashType,
     commitment: &UtxoCommitment,
     level: VerificationLevel,
+    request_timeout: std::time::Duration,
+    network: blvm_consensus::types::Network,
 ) -> UtxoCommitmentResult<()> {
     let mut checker = SnapshotChecker::new()?;
     let mut index = 0u32;
     let mut chunk_count = 1u32;
     while index < chunk_count {
         let chunk = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
+            request_timeout,
             network_client.request_utxo_chunk(
                 peer_id,
                 height,
@@ -807,7 +829,7 @@ async fn download_matching_set<C: UtxoCommitmentsNetworkClient>(
         .map_err(|_| {
             UtxoCommitmentError::VerificationFailed("UTXO set chunk request timed out".to_string())
         })??;
-        if chunk.coins.len() as u32
+        if u32::try_from(chunk.coins.len()).unwrap_or(u32::MAX)
             > crate::utxo_commitments::network_integration::UTXO_COIN_CHUNK_LEN
         {
             return Err(UtxoCommitmentError::VerificationFailed(
@@ -849,7 +871,7 @@ async fn download_matching_set<C: UtxoCommitmentsNetworkClient>(
         }
         index += 1;
     }
-    checker.finish(commitment, level)?;
+    checker.finish(commitment, level, network)?;
     Ok(())
 }
 
@@ -899,6 +921,7 @@ impl SnapshotChecker {
         self,
         commitment: &UtxoCommitment,
         level: VerificationLevel,
+        network: blvm_consensus::types::Network,
     ) -> UtxoCommitmentResult<[u8; 32]> {
         use crate::utxo_commitments::verification::{
             AnchorPolicy, accept_snapshot_hash, internal_block_hash_matches_display,
@@ -910,13 +933,28 @@ impl SnapshotChecker {
             VerificationLevel::Minimal => AnchorPolicy::PeerAttestationOnly,
             VerificationLevel::Standard | VerificationLevel::Paranoid => AnchorPolicy::RequirePin,
         };
-        accept_snapshot_hash(policy, commitment.block_height, &hash_serialized, true)?;
-        if let Some(pin) = mainnet_assumeutxo_pin(commitment.block_height)
-            && !internal_block_hash_matches_display(&commitment.block_hash, pin.block_hash_display)
-        {
-            return Err(UtxoCommitmentError::VerificationFailed(
-                "snapshot block hash does not match the release pin".to_string(),
-            ));
+        if network == blvm_consensus::types::Network::Mainnet {
+            accept_snapshot_hash(policy, commitment.block_height, &hash_serialized, true)?;
+            if let Some(pin) = mainnet_assumeutxo_pin(commitment.block_height)
+                && !internal_block_hash_matches_display(
+                    &commitment.block_hash,
+                    pin.block_hash_display,
+                )?
+            {
+                return Err(UtxoCommitmentError::VerificationFailed(
+                    "snapshot block hash does not match the release pin".to_string(),
+                ));
+            }
+        } else {
+            match policy {
+                AnchorPolicy::PeerAttestationOnly => {}
+                AnchorPolicy::RequirePin => {
+                    return Err(UtxoCommitmentError::VerificationFailed(format!(
+                        "height {} has no release pin; peer attestation is not accepted at this verification level",
+                        commitment.block_height
+                    )));
+                }
+            }
         }
         Ok(hash_serialized)
     }
@@ -1120,6 +1158,31 @@ mod initial_sync_context_tests {
                 .contains("sequence_prev_mtp and difficulty_ancestor"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn checkpoint_replay_rejects_a_tip_below_the_checkpoint() {
+        let sync = InitialSync::from_config(
+            UtxoCommitmentsConfig::default(),
+            crate::types::Network::Regtest,
+        )
+        .with_sequence_prev_mtp(std::sync::Arc::new(|_| Some(0)))
+        .with_difficulty_ancestor(std::sync::Arc::new(|_| Some((0, 0))));
+        let mut tree = UtxoMerkleTree::new().unwrap();
+        let err = poll_ready(sync.complete_sync_from_checkpoint(
+            &mut tree,
+            5,
+            1,
+            &UnusedClient,
+            |_height| async { Ok([0u8; 32]) },
+            "peer",
+            crate::types::Network::Regtest,
+            0,
+            None,
+            None,
+        ))
+        .unwrap_err();
+        assert!(err.to_string().contains("below checkpoint"), "{err}");
     }
 
     fn poll_ready<T>(fut: impl std::future::Future<Output = T>) -> T {
@@ -1447,6 +1510,278 @@ mod initial_sync_context_tests {
         let text = err.to_string();
         assert!(
             text.contains("bits") || text.contains("proof of work") || text.contains("work"),
+            "{text}"
+        );
+    }
+
+    #[cfg(feature = "utxo-proof-verification")]
+    struct DownloadClient {
+        commitment: UtxoCommitment,
+        coin: crate::utxo_commitments::network_integration::UtxoCoinRecord,
+        chunk_requested: std::sync::atomic::AtomicBool,
+    }
+
+    #[cfg(feature = "utxo-proof-verification")]
+    impl crate::utxo_commitments::network_integration::UtxoCommitmentsNetworkClient for DownloadClient {
+        fn request_utxo_set(
+            &self,
+            _peer_id: &str,
+            height: Natural,
+            block_hash: HashType,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = UtxoCommitmentResult<UtxoCommitment>> + Send + '_>,
+        > {
+            let commitment = self.commitment.clone();
+            Box::pin(async move {
+                if height != commitment.block_height || block_hash != commitment.block_hash {
+                    return Err(UtxoCommitmentError::VerificationFailed(
+                        "commitment request does not match the header-chain tip".to_string(),
+                    ));
+                }
+                Ok(commitment)
+            })
+        }
+
+        fn request_utxo_chunk(
+            &self,
+            _peer_id: &str,
+            height: Natural,
+            block_hash: HashType,
+            chunk_index: u32,
+            _chunk_size: u32,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = UtxoCommitmentResult<
+                            crate::utxo_commitments::network_integration::UtxoCoinChunk,
+                        >,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            self.chunk_requested
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let coin = self.coin.clone();
+            let expected_height = self.commitment.block_height;
+            let expected_hash = self.commitment.block_hash;
+            Box::pin(async move {
+                if height != expected_height || block_hash != expected_hash || chunk_index != 0 {
+                    return Err(UtxoCommitmentError::VerificationFailed(
+                        "UTXO chunk request does not continue the download".to_string(),
+                    ));
+                }
+                Ok(
+                    crate::utxo_commitments::network_integration::UtxoCoinChunk {
+                        chunk_index: 0,
+                        chunk_count: 1,
+                        coins: vec![coin],
+                    },
+                )
+            })
+        }
+
+        fn request_filtered_block(
+            &self,
+            _peer_id: &str,
+            _block_hash: HashType,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = UtxoCommitmentResult<
+                            crate::utxo_commitments::network_integration::FilteredBlock,
+                        >,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            Box::pin(async { unreachable!("initial sync downloads the full set") })
+        }
+
+        fn request_full_block(
+            &self,
+            _peer_id: &str,
+            _block_hash: HashType,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = UtxoCommitmentResult<
+                            crate::utxo_commitments::network_integration::FullBlock,
+                        >,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            Box::pin(async { unreachable!("initial sync downloads the full set") })
+        }
+
+        fn get_peer_ids(&self) -> Vec<String> {
+            (1..=5).map(|i| format!("peer{i}")).collect()
+        }
+    }
+
+    #[cfg(feature = "utxo-proof-verification")]
+    #[test]
+    fn empty_proofs_reach_download_when_proof_verification_is_enabled() {
+        use crate::utxo_commitments::peer_consensus::{AsnTable, PeerInfo};
+        use std::net::IpAddr;
+
+        let genesis = crate::genesis::regtest_genesis();
+        let block_hash = compute_block_hash(&genesis.header);
+        let outpoint = OutPoint {
+            hash: [0x11; 32],
+            index: 0,
+        };
+        let utxo = UTXO {
+            value: 1_000,
+            script_pubkey: vec![0x51].into(),
+            height: 0,
+            is_coinbase: false,
+        };
+        let mut tree = UtxoMerkleTree::new().unwrap();
+        tree.insert(outpoint, utxo.clone()).unwrap();
+        let commitment = tree.generate_commitment(block_hash, 0);
+        let client = DownloadClient {
+            commitment: commitment.clone(),
+            coin: crate::utxo_commitments::network_integration::UtxoCoinRecord {
+                txid: outpoint.hash,
+                vout: outpoint.index,
+                height: 0,
+                coinbase: false,
+                amount: utxo.value,
+                script: utxo.script_pubkey.to_vec(),
+            },
+            chunk_requested: std::sync::atomic::AtomicBool::new(false),
+        };
+        let table = AsnTable::default();
+        let peers: Vec<(PeerInfo, String)> = (1u8..=5)
+            .map(|i| {
+                let address = IpAddr::from([i, 0, 0, 1]);
+                (PeerInfo::from_address(address, &table), format!("peer{i}"))
+            })
+            .collect();
+        let cfg = UtxoCommitmentsConfig {
+            verification_level: VerificationLevel::Minimal,
+            ..UtxoCommitmentsConfig::default()
+        };
+        let sync = InitialSync::from_config(cfg, crate::types::Network::Regtest);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let accepted = runtime
+            .block_on(sync.execute_initial_sync(&peers, &[genesis.header.clone()], &client))
+            .expect("empty proofs fall through to download");
+        assert_eq!(accepted, commitment);
+        assert!(
+            client
+                .chunk_requested
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "empty proofs must download the UTXO set"
+        );
+    }
+
+    struct HangingClient;
+
+    impl crate::utxo_commitments::network_integration::UtxoCommitmentsNetworkClient for HangingClient {
+        fn request_utxo_set(
+            &self,
+            _peer_id: &str,
+            _height: Natural,
+            _block_hash: HashType,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = UtxoCommitmentResult<UtxoCommitment>> + Send + '_>,
+        > {
+            Box::pin(std::future::pending())
+        }
+
+        fn request_utxo_chunk(
+            &self,
+            _peer_id: &str,
+            _height: Natural,
+            _block_hash: HashType,
+            _chunk_index: u32,
+            _chunk_size: u32,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = UtxoCommitmentResult<
+                            crate::utxo_commitments::network_integration::UtxoCoinChunk,
+                        >,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            Box::pin(async { unreachable!("timed-out peers never download") })
+        }
+
+        fn request_filtered_block(
+            &self,
+            _peer_id: &str,
+            _block_hash: HashType,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = UtxoCommitmentResult<
+                            crate::utxo_commitments::network_integration::FilteredBlock,
+                        >,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            Box::pin(async { unreachable!("timed-out peers never download") })
+        }
+
+        fn request_full_block(
+            &self,
+            _peer_id: &str,
+            _block_hash: HashType,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = UtxoCommitmentResult<
+                            crate::utxo_commitments::network_integration::FullBlock,
+                        >,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            Box::pin(async { unreachable!("timed-out peers never download") })
+        }
+
+        fn get_peer_ids(&self) -> Vec<String> {
+            (1..=5).map(|i| format!("peer{i}")).collect()
+        }
+    }
+
+    #[test]
+    fn commitment_requests_honor_the_configured_timeout() {
+        use crate::utxo_commitments::peer_consensus::{AsnTable, PeerInfo};
+        use std::net::IpAddr;
+
+        let genesis = crate::genesis::regtest_genesis();
+        let table = AsnTable::default();
+        let peers: Vec<(PeerInfo, String)> = (1u8..=5)
+            .map(|i| {
+                let address = IpAddr::from([i, 0, 0, 1]);
+                (PeerInfo::from_address(address, &table), format!("peer{i}"))
+            })
+            .collect();
+        let mut cfg = UtxoCommitmentsConfig::default();
+        cfg.consensus.request_timeout_secs = 0;
+        let sync = InitialSync::from_config(cfg, crate::types::Network::Regtest);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let err = runtime
+            .block_on(sync.execute_initial_sync(&peers, &[genesis.header.clone()], &HangingClient))
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.contains("consensus")
+                || text.contains("Insufficient")
+                || text.contains("No consensus")
+                || text.contains("peers"),
             "{text}"
         );
     }

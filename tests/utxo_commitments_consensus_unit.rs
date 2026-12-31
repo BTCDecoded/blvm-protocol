@@ -508,7 +508,11 @@ mod tests {
         checker.push(&coin).unwrap();
         assert!(
             checker
-                .finish(&commitment, VerificationLevel::Minimal)
+                .finish(
+                    &commitment,
+                    VerificationLevel::Minimal,
+                    blvm_protocol::types::Network::Mainnet,
+                )
                 .is_ok()
         );
 
@@ -518,7 +522,11 @@ mod tests {
         checker.push(&coin).unwrap();
         assert!(
             checker
-                .finish(&swapped, VerificationLevel::Minimal)
+                .finish(
+                    &swapped,
+                    VerificationLevel::Minimal,
+                    blvm_protocol::types::Network::Mainnet,
+                )
                 .is_err()
         );
 
@@ -527,7 +535,11 @@ mod tests {
         checker.push(&coin).unwrap();
         assert!(
             checker
-                .finish(&pinned, VerificationLevel::Standard)
+                .finish(
+                    &pinned,
+                    VerificationLevel::Standard,
+                    blvm_protocol::types::Network::Mainnet,
+                )
                 .is_err()
         );
         pinned.block_height = 100;
@@ -535,7 +547,11 @@ mod tests {
         checker.push(&coin).unwrap();
         assert!(
             checker
-                .finish(&pinned, VerificationLevel::Standard)
+                .finish(
+                    &pinned,
+                    VerificationLevel::Standard,
+                    blvm_protocol::types::Network::Mainnet,
+                )
                 .is_err()
         );
 
@@ -595,6 +611,16 @@ mod tests {
             .chain((6..=10).map(|i| reply(i, &other_hash)))
             .collect();
         assert!(engine.find_consensus(split, 10).is_err());
+
+        let repeated: Vec<_> = (0..5).map(|_| reply(1, &agreed)).collect();
+        assert!(
+            engine.find_consensus(repeated, 5).is_err(),
+            "one address must not satisfy a five-peer quorum"
+        );
+
+        let conflicting = vec![reply(1, &agreed), reply(1, &other_hash)];
+        let err = engine.find_consensus(conflicting, 2).unwrap_err();
+        assert!(err.to_string().contains("conflicting"), "{err}");
     }
 
     #[test]
@@ -679,7 +705,7 @@ mod tests {
         assert!(accept_snapshot_hash(AnchorPolicy::RequirePin, 100, &fake, true).is_err());
 
         let pin = mainnet_assumeutxo_pin(840_000).unwrap();
-        let good = display_hash_bytes(pin.hash_serialized_display);
+        let good = display_hash_bytes(pin.hash_serialized_display).unwrap();
         assert!(accept_snapshot_hash(AnchorPolicy::RequirePin, 840_000, &good, true).is_ok());
         assert!(accept_snapshot_hash(AnchorPolicy::RequirePin, 840_000, &fake, true).is_err());
         assert!(
@@ -689,12 +715,12 @@ mod tests {
         let coin_a = ([1u8; 32], 0u32, 1u32, false, 5i64, &b"\x51"[..]);
         let coin_b = ([2u8; 32], 0u32, 1u32, false, 7i64, &b"\x52"[..]);
         assert_eq!(
-            hash_serialized_3(&[coin_a, coin_b]),
-            hash_serialized_3(&[coin_b, coin_a])
+            hash_serialized_3(&[coin_a, coin_b]).unwrap(),
+            hash_serialized_3(&[coin_b, coin_a]).unwrap()
         );
         assert_ne!(
-            hash_serialized_3(&[coin_a, coin_b]),
-            hash_serialized_3(&[coin_a])
+            hash_serialized_3(&[coin_a, coin_b]).unwrap(),
+            hash_serialized_3(&[coin_a]).unwrap()
         );
     }
 
@@ -706,5 +732,79 @@ mod tests {
         let other = UtxoCommitment::new([3; 32], 10, 1, 5, [2; 32]);
         assert!(tip_cross_check_matches(&local, &same));
         assert!(!tip_cross_check_matches(&local, &other));
+    }
+
+    #[test]
+    fn hash_and_forward_checks_reject_bad_inputs_and_allow_a_supply_decrease() {
+        use blvm_protocol::utxo_commitments::verification::{
+            display_hash_bytes, hash_serialized_3, verify_forward_consistency,
+        };
+
+        let coin = ([1u8; 32], 0u32, 1u32, false, 5i64, &b"\x51"[..]);
+        assert!(hash_serialized_3(&[coin, coin]).is_err());
+        assert!(display_hash_bytes("not-hex").is_err());
+        assert!(display_hash_bytes("aa").is_err());
+
+        let initial = UtxoCommitment::new([0; 32], 100, 1, 10, [0; 32]);
+        let decreased = UtxoCommitment::new([0; 32], 50, 1, 11, [0; 32]);
+        assert!(verify_forward_consistency(&initial, &decreased, 1).unwrap());
+
+        let overflow = UtxoCommitment::new([0; 32], 100, 1, u64::MAX, [0; 32]);
+        assert!(verify_forward_consistency(&overflow, &decreased, 1).is_err());
+    }
+
+    #[test]
+    fn snapshot_pins_apply_only_on_mainnet() {
+        use blvm_protocol::utxo_commitments::config::VerificationLevel;
+        use blvm_protocol::utxo_commitments::initial_sync::SnapshotChecker;
+        use blvm_protocol::utxo_commitments::network_integration::UtxoCoinRecord;
+
+        let coin = UtxoCoinRecord {
+            txid: [4; 32],
+            vout: 0,
+            height: 1,
+            coinbase: true,
+            amount: 50_000,
+            script: vec![0x51],
+        };
+        let mut tree = UtxoMerkleTree::new().unwrap();
+        tree.insert(
+            OutPoint {
+                hash: coin.txid,
+                index: coin.vout,
+            },
+            UTXO {
+                value: coin.amount,
+                script_pubkey: coin.script.clone().into(),
+                height: u64::from(coin.height),
+                is_coinbase: coin.coinbase,
+            },
+        )
+        .unwrap();
+        let commitment = tree.generate_commitment([9; 32], 100);
+
+        let mut checker = SnapshotChecker::new().unwrap();
+        checker.push(&coin).unwrap();
+        assert!(
+            checker
+                .finish(
+                    &commitment,
+                    VerificationLevel::Minimal,
+                    blvm_protocol::types::Network::Regtest,
+                )
+                .is_ok()
+        );
+
+        let mut checker = SnapshotChecker::new().unwrap();
+        checker.push(&coin).unwrap();
+        assert!(
+            checker
+                .finish(
+                    &commitment,
+                    VerificationLevel::Standard,
+                    blvm_protocol::types::Network::Regtest,
+                )
+                .is_err()
+        );
     }
 }

@@ -526,6 +526,10 @@ impl ProtocolConfig {
         if self.service_flags.node_governance {
             set_flag(&mut flags, commons::NODE_GOVERNANCE);
         }
+        #[cfg(feature = "bip324")]
+        if self.service_flags.node_v2_transport {
+            set_flag(&mut flags, standard::NODE_V2_TRANSPORT);
+        }
 
         flags
     }

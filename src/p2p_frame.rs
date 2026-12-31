@@ -48,6 +48,11 @@ pub fn parse_p2p_frame(
 
     let cmd_bytes = &data[4..16];
     let end = cmd_bytes.iter().position(|&b| b == 0).unwrap_or(12);
+    if cmd_bytes[end..].iter().any(|&b| b != 0) {
+        return Err(ProtocolError::InvalidMessage(Cow::Borrowed(
+            "Non-zero command padding",
+        )));
+    }
     let command = std::str::from_utf8(&cmd_bytes[..end]).map_err(|_| {
         ProtocolError::InvalidMessage(Cow::Borrowed("Invalid UTF-8 in P2P command"))
     })?;
@@ -89,13 +94,28 @@ pub fn build_p2p_frame(magic: [u8; 4], command: &str, payload: &[u8]) -> Result<
             "P2P command longer than 12 bytes",
         )));
     }
+    if command.as_bytes().contains(&0) {
+        return Err(ProtocolError::InvalidMessage(Cow::Borrowed(
+            "P2P command contains a NUL byte",
+        )));
+    }
+    if payload.len() > MAX_PROTOCOL_PAYLOAD {
+        return Err(ProtocolError::MessageTooLarge {
+            size: payload.len(),
+            max: MAX_PROTOCOL_PAYLOAD,
+        });
+    }
+    let payload_len = u32::try_from(payload.len()).map_err(|_| ProtocolError::MessageTooLarge {
+        size: payload.len(),
+        max: MAX_PROTOCOL_PAYLOAD,
+    })?;
 
     let mut message = Vec::with_capacity(24 + payload.len());
     message.extend_from_slice(&magic);
     let mut command_bytes = [0u8; 12];
     command_bytes[..command.len()].copy_from_slice(command.as_bytes());
     message.extend_from_slice(&command_bytes);
-    message.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    message.extend_from_slice(&payload_len.to_le_bytes());
     message.extend_from_slice(&bitcoin_p2p_payload_checksum(payload));
     message.extend_from_slice(payload);
     Ok(message)
@@ -131,5 +151,21 @@ mod tests {
         let magic_le = u32::from_le_bytes(BITCOIN_MAGIC_MAINNET);
         let err = parse_p2p_frame(&frame, magic_le, |c| c == "ping").unwrap_err();
         assert!(format!("{err}").contains("Unknown command"));
+    }
+
+    #[test]
+    fn parse_rejects_nonzero_command_padding() {
+        let mut frame = build_p2p_frame(BITCOIN_MAGIC_MAINNET, "ping", &[]).unwrap();
+        frame[9] = b'x';
+        let magic_le = u32::from_le_bytes(BITCOIN_MAGIC_MAINNET);
+        let err = parse_p2p_frame(&frame, magic_le, |c| c == "ping").unwrap_err();
+        assert!(format!("{err}").contains("Non-zero command padding"));
+    }
+
+    #[test]
+    fn build_rejects_nul_and_oversized_payload() {
+        assert!(build_p2p_frame(BITCOIN_MAGIC_MAINNET, "pi\0ng", &[]).is_err());
+        let oversized = vec![0u8; MAX_PROTOCOL_PAYLOAD + 1];
+        assert!(build_p2p_frame(BITCOIN_MAGIC_MAINNET, "ping", &oversized).is_err());
     }
 }

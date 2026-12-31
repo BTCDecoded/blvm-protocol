@@ -99,14 +99,69 @@ impl EconomicParameters {
         block_subsidy_at_interval(height, self.halving_interval, self.initial_subsidy as i64) as u64
     }
 
-    /// Calculate total supply up to a given height
+    /// Calculate total supply up to a given height, inclusive.
     pub fn total_supply_at_height(&self, height: u64) -> u64 {
-        let mut total = 0u64;
-
-        for h in 0..=height {
-            total = total.saturating_add(self.get_block_subsidy(h));
+        if !self.subsidy_schedule.is_empty() {
+            return self.custom_supply_at_height(height);
+        }
+        if self.halving_interval == 0 {
+            return 0;
         }
 
+        let mut total = 0u64;
+        let mut epoch = 0u64;
+        loop {
+            let subsidy = self.get_block_subsidy(epoch.saturating_mul(self.halving_interval));
+            let epoch_start = epoch.saturating_mul(self.halving_interval);
+            if epoch_start > height {
+                break;
+            }
+            let epoch_end = epoch_start
+                .saturating_add(self.halving_interval)
+                .saturating_sub(1);
+            let last = height.min(epoch_end);
+            let blocks = last.saturating_sub(epoch_start).saturating_add(1);
+            total = total.saturating_add(subsidy.saturating_mul(blocks));
+            if last == height || subsidy == 0 {
+                break;
+            }
+            epoch = epoch.saturating_add(1);
+            if epoch == 0 {
+                break;
+            }
+        }
+        total
+    }
+
+    fn custom_supply_at_height(&self, height: u64) -> u64 {
+        let mut schedule = self.subsidy_schedule.clone();
+        schedule.sort_by_key(|(start, _)| *start);
+        let mut deduped: Vec<(u64, u64)> = Vec::new();
+        for (start, subsidy) in schedule {
+            if let Some(last) = deduped.last_mut()
+                && last.0 == start
+            {
+                last.1 = subsidy;
+            } else {
+                deduped.push((start, subsidy));
+            }
+        }
+
+        let mut total = 0u64;
+        for (i, (start, subsidy)) in deduped.iter().enumerate() {
+            if *start > height {
+                break;
+            }
+            let end = deduped
+                .get(i + 1)
+                .map(|(next, _)| next.saturating_sub(1))
+                .unwrap_or(height);
+            let last = height.min(end);
+            if last >= *start {
+                let blocks = last - *start + 1;
+                total = total.saturating_add(subsidy.saturating_mul(blocks));
+            }
+        }
         total
     }
 
@@ -309,5 +364,25 @@ mod tests {
 
         assert_eq!(mainnet1, mainnet2);
         assert_eq!(mainnet1, testnet); // Mainnet and testnet have same economic params
+    }
+
+    #[test]
+    fn total_supply_is_inclusive_and_handles_a_huge_height() {
+        let params = EconomicParameters::mainnet();
+        assert_eq!(
+            params.total_supply_at_height(9),
+            10 * params.initial_subsidy
+        );
+        let huge = params.total_supply_at_height(u64::MAX);
+        assert!(huge <= params.max_money_supply);
+    }
+
+    #[test]
+    fn custom_schedule_supply_is_inclusive() {
+        let mut params = EconomicParameters::mainnet();
+        params.subsidy_schedule = vec![(0, 10), (5, 3)];
+        assert_eq!(params.total_supply_at_height(0), 10);
+        assert_eq!(params.total_supply_at_height(4), 50);
+        assert_eq!(params.total_supply_at_height(5), 53);
     }
 }

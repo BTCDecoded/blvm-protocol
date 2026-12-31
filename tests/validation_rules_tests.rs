@@ -188,6 +188,16 @@ fn test_script_size_validation() {
         err.to_string().contains("Script size exceeds maximum"),
         "{err}"
     );
+
+    let mut oversized_output = create_simple_transaction();
+    oversized_output.outputs[0].script_pubkey = vec![0u8; 10_001];
+    let err = engine
+        .validate_transaction_with_protocol(&oversized_output, &context)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("Script size exceeds maximum"),
+        "{err}"
+    );
 }
 
 // ============================================================================

@@ -106,22 +106,22 @@ impl ScriptType {
             return None;
         }
 
-        // Multi-sig format: OP_n <pubkey1> ... <pubkeym> OP_m OP_CHECKMULTISIG
+        // Multi-sig format: OP_m <pubkey1> ... <pubkeyn> OP_n OP_CHECKMULTISIG
         // OP_CHECKMULTISIG = 0xae
         if script[script.len() - 1] != OP_CHECKMULTISIG {
             return None;
         }
 
-        // Parse m (number of required signatures)
-        let m_opcode = script[script.len() - 2];
+        // Parse m (number of required signatures) - first opcode
+        let m_opcode = script[0];
         let m = if (OP_1..=OP_16).contains(&m_opcode) {
             m_opcode - OP_1 + 1
         } else {
             return None;
         };
 
-        // Parse n (number of public keys) - first opcode
-        let n_opcode = script[0];
+        // Parse n (number of public keys) - opcode before OP_CHECKMULTISIG
+        let n_opcode = script[script.len() - 2];
         let n = if (OP_1..=OP_16).contains(&n_opcode) {
             n_opcode - OP_1 + 1
         } else {
@@ -596,15 +596,13 @@ mod tests {
 
     #[test]
     fn test_detect_multisig() {
-        // 2-of-3 multi-sig: OP_3 <pubkey1> <pubkey2> <pubkey3> OP_2 OP_CHECKMULTISIG
-        // Format: OP_n (n keys) <pubkey1>...<pubkeyn> OP_m (m required) OP_CHECKMULTISIG
-        let mut script = vec![OP_3]; // n=3 keys
-        // Add 3 pubkeys (33 bytes each)
+        // 2-of-3 multi-sig: OP_2 <pubkey1> <pubkey2> <pubkey3> OP_3 OP_CHECKMULTISIG
+        let mut script = vec![OP_2];
         for _ in 0..3 {
             script.push(PUSH_33_BYTES);
             script.extend(vec![0u8; 33]);
         }
-        script.push(OP_2); // m=2 required signatures
+        script.push(OP_3);
         script.push(OP_CHECKMULTISIG);
 
         let script_type = ScriptType::detect(&ByteString::from(script));
@@ -615,6 +613,19 @@ mod tests {
             }
             _ => panic!("Expected MultiSig, got {:?}", script_type),
         }
+
+        // The inverted fixture is not a Bitcoin multisig script.
+        let mut inverted = vec![OP_3];
+        for _ in 0..3 {
+            inverted.push(PUSH_33_BYTES);
+            inverted.extend(vec![0u8; 33]);
+        }
+        inverted.push(OP_2);
+        inverted.push(OP_CHECKMULTISIG);
+        assert_eq!(
+            ScriptType::detect(&ByteString::from(inverted)),
+            ScriptType::Unknown
+        );
     }
 
     #[test]

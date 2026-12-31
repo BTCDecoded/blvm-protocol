@@ -173,36 +173,16 @@ impl NetworkConstants {
         })
     }
 
-    /// Mainnet checkpoints for fast sync
+    /// Mainnet checkpoints for fast sync.
+    ///
+    /// Placeholder all-zero hashes are not published. Real hashes can be added later.
     fn mainnet_checkpoints() -> Vec<Checkpoint> {
-        vec![
-            Checkpoint {
-                height: 11111,
-                hash: [
-                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                ],
-                timestamp: 1231006505,
-            },
-            // Add more checkpoints as needed
-        ]
+        Vec::new()
     }
 
-    /// Testnet checkpoints for fast sync
+    /// Testnet checkpoints for fast sync.
     fn testnet_checkpoints() -> Vec<Checkpoint> {
-        vec![
-            Checkpoint {
-                height: 11111,
-                hash: [
-                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                ],
-                timestamp: 1296688602,
-            },
-            // Add more checkpoints as needed
-        ]
+        Vec::new()
     }
 }
 
@@ -345,13 +325,9 @@ mod tests {
         let testnet = NetworkConstants::testnet().unwrap();
         let regtest = NetworkConstants::regtest().unwrap();
 
-        // Mainnet should have checkpoints
-        assert!(!mainnet.checkpoints.is_empty());
-
-        // Testnet should have checkpoints
-        assert!(!testnet.checkpoints.is_empty());
-
-        // Regtest should have no checkpoints
+        // Placeholder hashes are not published until real checkpoint hashes exist.
+        assert!(mainnet.checkpoints.is_empty());
+        assert!(testnet.checkpoints.is_empty());
         assert!(regtest.checkpoints.is_empty());
 
         // Check that checkpoints are ordered by height

@@ -28,6 +28,36 @@ use blvm_consensus::types::{ByteString, Transaction, UtxoSet};
 use script_analyzer::TransactionType;
 use serde::{Deserialize, Serialize};
 
+/// Payload pushed immediately after `OP_RETURN`. Truncated pushes are rejected.
+fn op_return_payload(script: &[u8]) -> Option<&[u8]> {
+    if script.first().copied() != Some(OP_RETURN) {
+        return None;
+    }
+    let rest = script.get(1..)?;
+    let opcode = *rest.first()?;
+    match opcode {
+        n @ 0x01..=0x4b => {
+            let n = n as usize;
+            rest.get(1..1 + n)
+        }
+        OP_PUSHDATA1 => {
+            let n = *rest.get(1)? as usize;
+            rest.get(2..2 + n)
+        }
+        OP_PUSHDATA2 => {
+            let len_bytes: [u8; 2] = rest.get(1..3)?.try_into().ok()?;
+            let n = u16::from_le_bytes(len_bytes) as usize;
+            rest.get(3..3 + n)
+        }
+        OP_PUSHDATA4 => {
+            let len_bytes: [u8; 4] = rest.get(1..5)?.try_into().ok()?;
+            let n = usize::try_from(u32::from_le_bytes(len_bytes)).ok()?;
+            rest.get(5..5 + n)
+        }
+        _ => None,
+    }
+}
+
 /// Default dust threshold (546 satoshis = 0.00000546 BTC)
 pub const DEFAULT_DUST_THRESHOLD: i64 = 546;
 
@@ -529,14 +559,13 @@ impl SpamFilter {
                 }
 
                 // Check for Taproot-specific spam patterns (annex, oversized control block)
-                if self.config.filter_taproot_spam {
-                    for output in &tx.outputs {
-                        if self.is_taproot_output(&output.script_pubkey)
-                            && self.detect_taproot_spam(output, witness)
-                        {
-                            return true;
-                        }
-                    }
+                if self.config.filter_taproot_spam
+                    && let Some(utxo_set) = utxo_set
+                    && let Some(utxo) = utxo_set.get(&tx.inputs[i].prevout)
+                    && self.is_taproot_output(&utxo.script_pubkey)
+                    && self.detect_taproot_spam(witness)
+                {
+                    return true;
                 }
 
                 // Envelope protocol in witness (inscription format: OP_0 OP_IF ... OP_ENDIF)
@@ -584,7 +613,7 @@ impl SpamFilter {
     /// Check if output is Taproot (P2TR)
     ///
     /// P2TR format: OP_1 + PUSH_32_BYTES + 32-byte x-only pubkey = 34 bytes
-    fn is_taproot_output(&self, script_pubkey: &ByteString) -> bool {
+    fn is_taproot_output(&self, script_pubkey: &[u8]) -> bool {
         // P2TR: OP_1 + PUSH_32_BYTES + 32-byte x-only pubkey = 34 bytes
         script_pubkey.len() == 34 && script_pubkey[0] == OP_1 && script_pubkey[1] == PUSH_32_BYTES
     }
@@ -594,41 +623,29 @@ impl SpamFilter {
     /// Checks for:
     /// - Taproot annexes (last witness element starting with OP_RESERVED)
     /// - Large control blocks (script path spends with deep trees)
-    fn detect_taproot_spam(
-        &self,
-        output: &blvm_consensus::types::TransactionOutput,
-        witness: &Witness,
-    ) -> bool {
-        if !self.is_taproot_output(&output.script_pubkey) {
-            return false;
+    fn detect_taproot_spam(&self, witness: &Witness) -> bool {
+        let has_annex = witness.len() >= 2
+            && witness.last().is_some_and(|last| {
+                !last.is_empty() && last[0] == blvm_consensus::opcodes::OP_RESERVED
+            });
+
+        // BIP-341: an annex is present only when there are at least two witness
+        // elements and the last one starts with 0x50.
+        if self.config.reject_taproot_annexes && has_annex {
+            return true;
         }
 
-        // Check for annex (last witness element starting with OP_RESERVED)
-        // BIP-341: Annex is the last witness element if it starts with 0x50
-        if self.config.reject_taproot_annexes {
-            if let Some(last) = witness.last() {
-                if !last.is_empty() && last[0] == blvm_consensus::opcodes::OP_RESERVED {
-                    // Annex detected — reject under relay policy when enabled
-                    return true;
-                }
-            }
-        }
-
-        // Check for large control blocks (script path spends)
-        // Control blocks are typically the last element in Taproot script path spends
-        // Format: 33 + 32*n bytes (where n is tree depth)
-        // Large control blocks suggest deep trees (potential data embedding)
-        if witness.len() >= 2 {
-            // Script path spend: script + control block + witness items
-            // Control block is typically the last element
-            if let Some(control_block) = witness.last() {
-                // Control block: 33 bytes base + 32 bytes per tree level
-                // TAPROOT_CONTROL_BASE_SIZE = 33, TAPROOT_CONTROL_NODE_SIZE = 32
-                // Relay policy uses a configurable threshold (default 289 bytes, depth 8)
-                if control_block.len() > self.config.max_taproot_control_size {
-                    return true;
-                }
-            }
+        // Script-path control block is the last element, or the one before an annex.
+        let control_block = if has_annex {
+            witness.get(witness.len().saturating_sub(2))
+        } else {
+            witness.last()
+        };
+        if witness.len() >= 2
+            && let Some(control_block) = control_block
+            && control_block.len() > self.config.max_taproot_control_size
+        {
+            return true;
         }
 
         false
@@ -875,7 +892,7 @@ impl SpamFilter {
         witnesses: Option<&[Witness]>,
         utxo_set: Option<&UtxoSet>,
     ) -> bool {
-        let tx_size = self.estimate_transaction_size_with_witness(tx, witnesses);
+        let tx_size = self.transaction_vsize(tx, witnesses);
 
         // If require_utxo_for_fee_rate is true and UTXO set unavailable, reject
         if self.config.require_utxo_for_fee_rate && utxo_set.is_none() {
@@ -885,7 +902,10 @@ impl SpamFilter {
 
         // Calculate fee rate
         let fee_rate = if let Some(utxo_set) = utxo_set {
-            self.calculate_fee_rate_accurate(tx, utxo_set, tx_size)
+            match self.calculate_fee_rate_accurate(tx, utxo_set, tx_size) {
+                Some(rate) => rate,
+                None => return false,
+            }
         } else {
             // Without UTXO inputs we cannot compute fee rate; skip to avoid false negatives
             // from the old min_fee_rate heuristic (REV-P-21).
@@ -902,39 +922,45 @@ impl SpamFilter {
         fee_rate < threshold
     }
 
+    fn transaction_vsize(&self, tx: &Transaction, witnesses: Option<&[Witness]>) -> usize {
+        match blvm_consensus::segwit::transaction_weight_from_stacks(tx, witnesses) {
+            Ok(weight) => blvm_consensus::witness::weight_to_vsize(weight) as usize,
+            Err(_) => self.estimate_transaction_size_with_witness(tx, witnesses),
+        }
+    }
+
     /// Calculate fee rate accurately using UTXO set
     fn calculate_fee_rate_accurate(
         &self,
         tx: &Transaction,
         utxo_set: &UtxoSet,
         tx_size: usize,
-    ) -> u64 {
+    ) -> Option<u64> {
         if tx_size == 0 {
-            return 0;
+            return Some(0);
         }
 
         // Calculate actual fee
         let mut input_total = 0u64;
         for input in &tx.inputs {
-            if let Some(utxo) = utxo_set.get(&input.prevout) {
-                let Ok(value) = u64::try_from(utxo.value) else {
-                    return 0;
-                };
-                input_total = input_total.saturating_add(value);
-            }
+            let utxo = utxo_set.get(&input.prevout)?;
+            let Ok(value) = u64::try_from(utxo.value) else {
+                return Some(0);
+            };
+            input_total = input_total.saturating_add(value);
         }
 
         let mut output_total = 0u64;
         for out in &tx.outputs {
             let Ok(value) = u64::try_from(out.value) else {
-                return 0;
+                return Some(0);
             };
             output_total = output_total.saturating_add(value);
         }
         let fee = input_total.saturating_sub(output_total);
 
         // Fee rate in satoshis per vbyte
-        if tx_size > 0 { fee / tx_size as u64 } else { 0 }
+        Some(if tx_size > 0 { fee / tx_size as u64 } else { 0 })
     }
 
     /// Detect transactions with large total witness size across all inputs
@@ -1060,17 +1086,15 @@ impl SpamFilter {
     /// - {"p":"brc-20","op":"transfer",...}
     /// - {"p":"brc-20","op":"deploy",...}
     fn has_brc20_pattern(&self, script: &ByteString) -> bool {
-        if script.len() < 20 {
-            return false;
-        }
-
         // Check for OP_RETURN
-        if script[0] != OP_RETURN {
+        if script.first().copied() != Some(OP_RETURN) {
             return false;
         }
 
-        // Extract data after OP_RETURN
-        let data = &script[1..];
+        // Extract the pushed payload after OP_RETURN.
+        let Some(data) = op_return_payload(script) else {
+            return false;
+        };
 
         // Try to decode as UTF-8
         let script_str = match std::str::from_utf8(data) {
@@ -1610,5 +1634,282 @@ impl From<SpamFilterConfig> for SpamFilterConfigSerializable {
             large_tx_threshold_bytes: config.large_tx_threshold_bytes,
             ordinals_strict_mode: config.ordinals_strict_mode,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blvm_consensus::types::{OutPoint, TransactionInput, TransactionOutput, UTXO};
+
+    fn filter() -> SpamFilter {
+        SpamFilter::new()
+    }
+
+    fn op_return_script(payload: &[u8]) -> ByteString {
+        let mut script = vec![OP_RETURN];
+        if payload.len() < 0x4c {
+            script.push(payload.len() as u8);
+        } else {
+            script.push(OP_PUSHDATA1);
+            script.push(payload.len() as u8);
+        }
+        script.extend_from_slice(payload);
+        ByteString::from(script)
+    }
+
+    #[test]
+    fn brc20_json_after_op_return_push_is_detected() {
+        let payload = br#"{"p":"brc-20","op":"mint","tick":"ordi","amt":"1"}"#;
+        let tx = Transaction {
+            version: 1,
+            inputs: vec![].into(),
+            outputs: vec![TransactionOutput {
+                value: 0,
+                script_pubkey: op_return_script(payload),
+            }]
+            .into(),
+            lock_time: 0,
+        };
+        assert!(filter().has_brc20_pattern(&tx.outputs[0].script_pubkey));
+        assert!(filter().detect_brc20(&tx));
+    }
+
+    #[test]
+    fn truncated_op_return_push_is_not_brc20() {
+        let mut script = vec![OP_RETURN, 0x20];
+        script.extend_from_slice(br#"{"p":"brc-20""#);
+        assert!(!filter().has_brc20_pattern(&ByteString::from(script)));
+    }
+
+    #[test]
+    fn single_element_taproot_witness_starting_with_0x50_is_not_an_annex() {
+        let witness = vec![vec![0x50; 64]];
+        assert!(!filter().detect_taproot_spam(&witness));
+    }
+
+    #[test]
+    fn taproot_annex_requires_a_preceding_stack_item() {
+        let witness = vec![vec![0x30; 64], vec![0x50, 0x01]];
+        assert!(filter().detect_taproot_spam(&witness));
+    }
+
+    #[test]
+    fn taproot_control_block_is_read_before_the_annex() {
+        let cfg = SpamFilterConfig {
+            reject_taproot_annexes: false,
+            max_taproot_control_size: 40,
+            ..SpamFilterConfig::default()
+        };
+        let filter = SpamFilter::with_config(cfg);
+        let control = vec![0xc0; 64];
+        let annex = vec![0x50; 8];
+        let witness = vec![vec![0x51], control, annex];
+        assert!(filter.detect_taproot_spam(&witness));
+    }
+
+    #[test]
+    fn missing_prevout_skips_the_low_fee_flag() {
+        let cfg = SpamFilterConfig {
+            filter_low_fee_rate: true,
+            min_fee_rate: 10_000,
+            ..SpamFilterConfig::default()
+        };
+        let filter = SpamFilter::with_config(cfg);
+        let prevout = OutPoint {
+            hash: [1u8; 32],
+            index: 0,
+        };
+        let tx = Transaction {
+            version: 1,
+            inputs: vec![TransactionInput {
+                prevout,
+                script_sig: Vec::new(),
+                sequence: 0xffff_ffff,
+            }]
+            .into(),
+            outputs: vec![TransactionOutput {
+                value: 1,
+                script_pubkey: vec![0x51],
+            }]
+            .into(),
+            lock_time: 0,
+        };
+        let empty = UtxoSet::default();
+        assert!(!filter.detect_low_fee_rate(&tx, None, Some(&empty)));
+
+        let mut funded = UtxoSet::default();
+        funded.insert(
+            prevout,
+            std::sync::Arc::new(UTXO {
+                value: 10_000,
+                script_pubkey: vec![0x51].into(),
+                height: 1,
+                is_coinbase: false,
+            }),
+        );
+        assert!(filter.detect_low_fee_rate(&tx, None, Some(&funded)));
+    }
+
+    #[test]
+    fn brc20_pushdata1_payload_is_detected() {
+        let mut payload = br#"{"p":"brc-20","op":"mint","tick":"ordi","amt":"1"}"#.to_vec();
+        payload.resize(80, b' ');
+        let script = op_return_script(&payload);
+        assert_eq!(script[1], OP_PUSHDATA1);
+        assert!(filter().has_brc20_pattern(&script));
+    }
+
+    #[test]
+    fn short_brc20_marker_is_detected_when_json_validation_is_off() {
+        let cfg = SpamFilterConfig {
+            use_json_validation_brc20: false,
+            ..SpamFilterConfig::default()
+        };
+        let filter = SpamFilter::with_config(cfg);
+        let script = op_return_script(b"brc-20");
+        assert!(script.len() < 20);
+        assert!(filter.has_brc20_pattern(&script));
+    }
+
+    fn p2tr_script() -> Vec<u8> {
+        let mut script = vec![OP_1, PUSH_32_BYTES];
+        script.extend_from_slice(&[0x11; 32]);
+        script
+    }
+
+    fn spend(prevout: OutPoint, output_script: Vec<u8>) -> Transaction {
+        Transaction {
+            version: 2,
+            inputs: vec![TransactionInput {
+                prevout,
+                script_sig: Vec::new(),
+                sequence: 0xffff_ffff,
+            }]
+            .into(),
+            outputs: vec![TransactionOutput {
+                value: 1_000,
+                script_pubkey: output_script,
+            }]
+            .into(),
+            lock_time: 0,
+        }
+    }
+
+    #[test]
+    fn taproot_spam_uses_the_spent_prevout() {
+        let cfg = SpamFilterConfig {
+            filter_dust: false,
+            filter_high_size_value_ratio: false,
+            filter_many_small_outputs: false,
+            filter_large_witness: false,
+            ..SpamFilterConfig::default()
+        };
+        let filter = SpamFilter::with_config(cfg);
+        let annex = vec![vec![0x30; 64], vec![0x50, 0x01]];
+        let taproot_prevout = OutPoint {
+            hash: [3u8; 32],
+            index: 0,
+        };
+        let legacy_prevout = OutPoint {
+            hash: [4u8; 32],
+            index: 0,
+        };
+        let mut utxos = UtxoSet::default();
+        utxos.insert(
+            taproot_prevout,
+            std::sync::Arc::new(UTXO {
+                value: 2_000,
+                script_pubkey: p2tr_script().into(),
+                height: 1,
+                is_coinbase: false,
+            }),
+        );
+        utxos.insert(
+            legacy_prevout,
+            std::sync::Arc::new(UTXO {
+                value: 2_000,
+                script_pubkey: vec![0x51].into(),
+                height: 1,
+                is_coinbase: false,
+            }),
+        );
+
+        let spent_taproot = spend(taproot_prevout, vec![0x51]);
+        let taproot_result = filter.is_spam_with_witness(
+            &spent_taproot,
+            Some(std::slice::from_ref(&annex)),
+            Some(&utxos),
+        );
+        assert!(
+            taproot_result.detected_types.contains(&SpamType::Ordinals),
+            "{taproot_result:?}"
+        );
+
+        let created_taproot = spend(legacy_prevout, p2tr_script());
+        let legacy_result = filter.is_spam_with_witness(
+            &created_taproot,
+            Some(std::slice::from_ref(&annex)),
+            Some(&utxos),
+        );
+        assert!(
+            !legacy_result.detected_types.contains(&SpamType::Ordinals),
+            "{legacy_result:?}"
+        );
+    }
+
+    #[test]
+    fn low_fee_rate_uses_virtual_size() {
+        let tx = Transaction {
+            version: 2,
+            inputs: vec![TransactionInput {
+                prevout: OutPoint {
+                    hash: [5u8; 32],
+                    index: 0,
+                },
+                script_sig: Vec::new(),
+                sequence: 0xffff_ffff,
+            }]
+            .into(),
+            outputs: vec![TransactionOutput {
+                value: 1_000,
+                script_pubkey: vec![0x51],
+            }]
+            .into(),
+            lock_time: 0,
+        };
+        let witnesses = vec![vec![vec![0x02; 200]]];
+        let weight =
+            blvm_consensus::segwit::transaction_weight_from_stacks(&tx, Some(&witnesses)).unwrap();
+        let vsize = blvm_consensus::witness::weight_to_vsize(weight) as usize;
+        let raw = crate::serialization::serialize_transaction_with_witness(&tx, &witnesses)
+            .unwrap()
+            .len();
+        assert!(raw > vsize, "raw {raw} vsize {vsize}");
+
+        let min_fee_rate = 10u64;
+        let fee = min_fee_rate * vsize as u64;
+        assert!(fee / raw as u64 <= min_fee_rate);
+
+        let cfg = SpamFilterConfig {
+            filter_low_fee_rate: true,
+            min_fee_rate,
+            filter_dust: false,
+            filter_high_size_value_ratio: false,
+            filter_many_small_outputs: false,
+            ..SpamFilterConfig::default()
+        };
+        let filter = SpamFilter::with_config(cfg);
+        let mut utxos = UtxoSet::default();
+        utxos.insert(
+            tx.inputs[0].prevout,
+            std::sync::Arc::new(UTXO {
+                value: 1_000 + fee as i64,
+                script_pubkey: vec![0x51].into(),
+                height: 1,
+                is_coinbase: false,
+            }),
+        );
+        assert!(!filter.detect_low_fee_rate(&tx, Some(&witnesses), Some(&utxos)));
     }
 }

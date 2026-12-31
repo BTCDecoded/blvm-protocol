@@ -138,15 +138,18 @@ fn read_compact_size(data: &[u8]) -> Option<(u64, usize)> {
         n @ 0..=252 => Some((n as u64, 1)),
         0xfd => {
             let bytes = data.get(1..3)?;
-            Some((u16::from_le_bytes([bytes[0], bytes[1]]) as u64, 3))
+            let n = u16::from_le_bytes([bytes[0], bytes[1]]) as u64;
+            (n >= 253).then_some((n, 3))
         }
         0xfe => {
             let bytes: [u8; 4] = data.get(1..5)?.try_into().ok()?;
-            Some((u32::from_le_bytes(bytes) as u64, 5))
+            let n = u32::from_le_bytes(bytes) as u64;
+            (n >= 65536).then_some((n, 5))
         }
         _ => {
             let bytes: [u8; 8] = data.get(1..9)?.try_into().ok()?;
-            Some((u64::from_le_bytes(bytes), 9))
+            let n = u64::from_le_bytes(bytes);
+            (n >= 0x1_0000_0000).then_some((n, 9))
         }
     }
 }
@@ -593,6 +596,13 @@ mod tests {
         for script in scripts {
             assert!(match_filter(&BLOCK_HASH, &wide, script));
         }
+    }
+
+    #[test]
+    fn non_canonical_compact_size_is_rejected() {
+        assert!(read_compact_size(&[0xfd, 0x01, 0x00]).is_none());
+        assert!(read_compact_size(&[0xfe, 0x01, 0x00, 0x00, 0x00]).is_none());
+        assert_eq!(read_compact_size(&[0x02]), Some((2, 1)));
     }
 
     fn hex_bytes(hex: &str) -> Vec<u8> {
