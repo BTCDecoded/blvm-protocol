@@ -759,3 +759,45 @@ fn strict_undo_connect_rejects_missing_bip54_boundary_when_forced_active() {
         .unwrap_err();
     assert!(err.to_string().contains("bip54_boundary"), "{err}");
 }
+
+#[test]
+fn bip30_skip_predicate_matches_network_and_flag() {
+    use crate::bip_validation::bip30_lookup_skippable;
+    use blvm_consensus::types::Network;
+
+    assert!(bip30_lookup_skippable(Network::Testnet, 21_112, true));
+    assert!(!bip30_lookup_skippable(Network::Testnet, 21_112, false));
+    assert!(!bip30_lookup_skippable(Network::Testnet, 21_111, true));
+    assert!(!bip30_lookup_skippable(Network::Regtest, 21_112, true));
+    assert!(bip30_lookup_skippable(Network::Mainnet, 227_932, true));
+    assert!(!bip30_lookup_skippable(Network::Mainnet, 227_931, true));
+}
+
+#[test]
+fn strict_undo_bip34_helper_flag_false_matches_legacy_helper() {
+    let mtp = 1_700_000_000;
+    let (engine, block, witnesses, utxos, context) = undo_connect_args(mtp);
+    let ancestor = std::sync::Arc::new(move |_| Some((0x207f_ffff, mtp)));
+    let prev_mtp = std::sync::Arc::new(move |h| (h == 4).then_some(mtp - 1_000));
+    let (legacy, legacy_utxos, legacy_undo) = engine
+        .validate_and_connect_block_strict_with_undo(
+            &block,
+            &witnesses,
+            &utxos,
+            20,
+            &context,
+            ancestor.clone(),
+            prev_mtp.clone(),
+            None,
+            None,
+        )
+        .unwrap();
+    let (flagged, flagged_utxos, flagged_undo) = engine
+        .validate_and_connect_block_strict_with_undo_bip34(
+            &block, &witnesses, &utxos, 20, &context, ancestor, prev_mtp, None, None, false,
+        )
+        .unwrap();
+    assert_eq!(legacy, flagged);
+    assert_eq!(legacy_utxos.len(), flagged_utxos.len());
+    assert_eq!(legacy_undo.entries.len(), flagged_undo.entries.len());
+}
