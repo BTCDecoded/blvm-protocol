@@ -652,3 +652,110 @@ fn strict_connect_refuses_missing_median_time() {
         .unwrap_err();
     assert!(err.to_string().contains("median_time_past"), "{err}");
 }
+
+fn undo_connect_args(
+    mtp: u64,
+) -> (
+    BitcoinProtocolEngine,
+    Block,
+    Vec<Vec<segwit::Witness>>,
+    UtxoSet,
+    validation::ProtocolValidationContext,
+) {
+    let engine = BitcoinProtocolEngine::new(ProtocolVersion::Regtest).unwrap();
+    let (block, witnesses, utxos) = time_locked_fixture(mtp);
+    let mut context =
+        validation::ProtocolValidationContext::new(ProtocolVersion::Regtest, 20).unwrap();
+    context.network_time = mtp + 600;
+    context.median_time_past = mtp;
+    (engine, block, witnesses, utxos, context)
+}
+
+#[test]
+fn strict_undo_connect_matches_connect_block_undo() {
+    let mtp = 1_700_000_000;
+    let (engine, block, witnesses, utxos, context) = undo_connect_args(mtp);
+    let ancestor = std::sync::Arc::new(move |_| Some((0x207f_ffff, mtp)));
+    let prev_mtp = std::sync::Arc::new(move |h| (h == 4).then_some(mtp - 1_000));
+    let (result, new_utxos, undo) = engine
+        .validate_and_connect_block_strict_with_undo(
+            &block,
+            &witnesses,
+            &utxos,
+            20,
+            &context,
+            ancestor.clone(),
+            prev_mtp.clone(),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(result, ValidationResult::Valid);
+
+    let consensus_ctx = engine
+        .strict_connect_block_validation_context(block::StrictConnectInputs {
+            height: 20,
+            network: blvm_consensus::types::Network::Regtest,
+            network_time: context.network_time,
+            median_time_past: context.median_time_past,
+            difficulty_ancestor: ancestor,
+            sequence_prev_mtp: prev_mtp,
+            bip34_hash_matches: false,
+            signet_challenge: None,
+            bip54_activation_override: None,
+            bip54_boundary: None,
+        })
+        .unwrap();
+    let (direct_result, direct_utxos, direct_undo) =
+        blvm_consensus::block::connect_block(&block, &witnesses, utxos, 20, &consensus_ctx)
+            .unwrap();
+    assert_eq!(direct_result, ValidationResult::Valid);
+    assert_eq!(undo.entries.len(), direct_undo.entries.len());
+    for (got, expect) in undo.entries.iter().zip(direct_undo.entries.iter()) {
+        assert_eq!(got.outpoint, expect.outpoint);
+        assert_eq!(got.previous_utxo.is_some(), expect.previous_utxo.is_some());
+        assert_eq!(got.new_utxo.is_some(), expect.new_utxo.is_some());
+    }
+    assert_eq!(new_utxos.len(), direct_utxos.len());
+}
+
+#[test]
+fn strict_undo_connect_rejects_zero_network_time() {
+    let mtp = 1_700_000_000;
+    let (engine, block, witnesses, utxos, mut context) = undo_connect_args(mtp);
+    context.network_time = 0;
+    let err = engine
+        .validate_and_connect_block_strict_with_undo(
+            &block,
+            &witnesses,
+            &utxos,
+            20,
+            &context,
+            std::sync::Arc::new(move |_| Some((0x207f_ffff, mtp))),
+            std::sync::Arc::new(move |_| Some(mtp - 1_000)),
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("network_time"), "{err}");
+}
+
+#[test]
+fn strict_undo_connect_rejects_missing_bip54_boundary_when_forced_active() {
+    let mtp = 1_700_000_000;
+    let (engine, block, witnesses, utxos, context) = undo_connect_args(mtp);
+    let err = engine
+        .validate_and_connect_block_strict_with_undo(
+            &block,
+            &witnesses,
+            &utxos,
+            2016,
+            &context,
+            std::sync::Arc::new(move |_| Some((0x207f_ffff, mtp))),
+            std::sync::Arc::new(move |_| Some(mtp - 1_000)),
+            None,
+            Some(0),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("bip54_boundary"), "{err}");
+}
