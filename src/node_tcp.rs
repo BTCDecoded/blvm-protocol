@@ -1026,11 +1026,8 @@ impl TcpFramedParser {
             ),
             ProtocolMessage::Block(msg) => {
                 // Must match `parse_message` cmd::BLOCK: consensus block+witness wire bytes, not bincode.
-                let payload = crate::serialization::serialize_block_with_witnesses(
-                    &msg.block,
-                    &msg.witnesses,
-                    true,
-                );
+                let payload = crate::wire::serialize_block_witnesses(&msg.block, &msg.witnesses)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
                 (cmd::BLOCK, payload)
             }
             ProtocolMessage::GetData(msg) => (
@@ -1246,4 +1243,53 @@ pub struct BanEntry {
     pub unban_timestamp: u64,
     /// Reason for ban (optional)
     pub reason: Option<String>,
+}
+
+#[cfg(test)]
+mod block_wire_tests {
+    use super::*;
+
+    #[test]
+    fn block_messages_serialize_consensus_witness_bytes() {
+        let tx = Transaction {
+            version: 1,
+            inputs: vec![blvm_consensus::types::TransactionInput {
+                prevout: blvm_consensus::types::OutPoint {
+                    hash: [1u8; 32],
+                    index: 0,
+                },
+                script_sig: Vec::new(),
+                sequence: 0xffff_ffff,
+            }]
+            .into(),
+            outputs: vec![blvm_consensus::types::TransactionOutput {
+                value: 1_000,
+                script_pubkey: vec![0x51],
+            }]
+            .into(),
+            lock_time: 0,
+        };
+        let message = ProtocolMessage::Block(BlockMessage {
+            block: blvm_consensus::types::Block {
+                header: BlockHeader {
+                    version: 1,
+                    prev_block_hash: [0u8; 32],
+                    merkle_root: [0u8; 32],
+                    timestamp: 1,
+                    bits: 0x1d00ffff,
+                    nonce: 0,
+                },
+                transactions: vec![tx].into(),
+            },
+            witnesses: vec![vec![vec![vec![0xaau8, 0xbb]]]],
+        });
+        let framed = TcpFramedParser::serialize_message(&message).unwrap();
+        let parsed = TcpFramedParser::parse_message(&framed, &[cmd::BLOCK]).unwrap();
+        match parsed {
+            ProtocolMessage::Block(block) => {
+                assert_eq!(block.witnesses, vec![vec![vec![vec![0xaau8, 0xbb]]]]);
+            }
+            other => panic!("expected a block, got {other:?}"),
+        }
+    }
 }

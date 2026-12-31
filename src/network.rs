@@ -704,7 +704,9 @@ pub fn process_network_message(
 ) -> Result<NetworkResponse> {
     let config = engine.get_config();
     match message {
-        NetworkMessage::Version(version) => process_version_message(version, peer_state, config),
+        NetworkMessage::Version(version) => {
+            process_version_message(engine, version, peer_state, config)
+        }
         NetworkMessage::VerAck => process_verack_message(peer_state),
         NetworkMessage::Addr(addr) => process_addr_message(addr, peer_state, config),
         NetworkMessage::AddrV2(addrv2) => process_addrv2_message(addrv2, peer_state, config),
@@ -720,7 +722,7 @@ pub fn process_network_message(
         NetworkMessage::Tx(tx, witnesses) => process_tx_message(engine, tx, witnesses, height),
         NetworkMessage::Ping(ping) => process_ping_message(ping, peer_state),
         NetworkMessage::Pong(pong) => process_pong_message(pong, peer_state),
-        NetworkMessage::MemPool => process_mempool_message(chain_access),
+        NetworkMessage::MemPool => process_mempool_message(chain_access, config),
         NetworkMessage::FeeFilter(feefilter) => process_feefilter_message(feefilter, peer_state),
         NetworkMessage::GetBlocks(getblocks) => {
             process_getblocks_message(getblocks, chain_access, config)
@@ -770,6 +772,7 @@ pub fn process_network_message(
 
 /// Process version message
 fn process_version_message(
+    engine: &BitcoinProtocolEngine,
     version: &VersionMessage,
     peer_state: &mut PeerState,
     config: &ProtocolConfig,
@@ -792,6 +795,12 @@ fn process_version_message(
     peer_state.services = version.services;
     peer_state.user_agent = version.user_agent.clone();
     peer_state.start_height = version.start_height;
+    peer_state.relay_tx = version.relay;
+    #[cfg(not(all(
+        feature = "bip324",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    let _ = engine;
 
     // BIP324: Check if peer supports v2 transport and we should negotiate it
     #[cfg(all(
@@ -805,7 +814,9 @@ fn process_version_message(
 
         if peer_supports_v2 && we_support_v2 {
             // Initiate v2 handshake (responder side)
-            let handshake = crate::v2_transport::V2Handshake::new_responder();
+            let handshake = crate::v2_transport::V2Handshake::new_responder_with_magic(
+                engine.get_network_params().magic_bytes,
+            );
             peer_state.v2_handshake = Some(std::sync::Arc::new(handshake));
             // Note: Actual handshake happens at connection level, not in version message
             // This just records that we should use v2 transport
@@ -840,6 +851,7 @@ fn process_addr_message(
 
     // Store addresses for future use
     peer_state.known_addresses.extend(addr.addresses.clone());
+    cap_known_addresses(peer_state, config.network_limits.max_addr_addresses);
 
     Ok(NetworkResponse::Ok)
 }
@@ -866,8 +878,16 @@ fn process_addrv2_message(
         // Note: Tor v3, I2P, CJDNS addresses cannot be converted to legacy format
         // but we still process them (they're stored in addrv2 format in node layer)
     }
+    cap_known_addresses(peer_state, config.network_limits.max_addr_addresses);
 
     Ok(NetworkResponse::Ok)
+}
+
+fn cap_known_addresses(peer_state: &mut PeerState, max_addrs: usize) {
+    if peer_state.known_addresses.len() > max_addrs {
+        let extra = peer_state.known_addresses.len() - max_addrs;
+        peer_state.known_addresses.drain(..extra);
+    }
 }
 
 /// Process inv message
@@ -1079,18 +1099,24 @@ fn process_pong_message(pong: &PongMessage, peer_state: &mut PeerState) -> Resul
 }
 
 /// Process mempool message
-fn process_mempool_message(chain_access: Option<&dyn ChainStateAccess>) -> Result<NetworkResponse> {
-    // Send all mempool transactions (if chain access provided)
+fn process_mempool_message(
+    chain_access: Option<&dyn ChainStateAccess>,
+    config: &ProtocolConfig,
+) -> Result<NetworkResponse> {
     if let Some(chain) = chain_access {
         let mempool_txs = chain.get_mempool_transactions();
-        let mut responses = Vec::with_capacity(mempool_txs.len());
-
-        for tx in mempool_txs {
-            responses.push(NetworkMessage::Tx(Arc::new(tx), Vec::new()));
+        let cap = config.network_limits.max_inv_items.min(mempool_txs.len());
+        let mut inventory = Vec::with_capacity(cap);
+        for tx in mempool_txs.iter().take(cap) {
+            inventory.push(InventoryVector {
+                inv_type: 1, // MSG_TX
+                hash: blvm_consensus::block::calculate_tx_id(tx),
+            });
         }
-
-        if !responses.is_empty() {
-            return Ok(NetworkResponse::SendMessages(responses));
+        if !inventory.is_empty() {
+            return Ok(NetworkResponse::SendMessage(Box::new(NetworkMessage::Inv(
+                InvMessage { inventory },
+            ))));
         }
     }
 
@@ -1417,6 +1443,12 @@ fn process_cmpctblock_message(
         return Ok(NetworkResponse::Reject("Compact blocks not enabled".into()));
     }
     let version = negotiated_compact_version(peer_state, config);
+    let n = cmpctblock.short_ids.len() + cmpctblock.prefilled_txs.len();
+    if n == 0 || n > 65536 || n > config.validation.max_txs_per_block {
+        return Ok(NetworkResponse::Reject(format!(
+            "compact block transaction count {n} is not usable"
+        )));
+    }
     let mempool = chain_access
         .map(|chain| chain.mempool_for_compact_block())
         .unwrap_or_default();
@@ -1428,11 +1460,15 @@ fn process_cmpctblock_message(
         peer_state.pending_compact = None;
         return finish_compact_block(engine, pending, utxo_set, height, config);
     }
-    let indices: Vec<u16> = pending
-        .missing
-        .iter()
-        .map(|(index, _)| u16::try_from(*index).unwrap_or(u16::MAX))
-        .collect();
+    let mut indices = Vec::with_capacity(pending.missing.len());
+    for (index, _) in &pending.missing {
+        let Ok(idx) = u16::try_from(*index) else {
+            return Ok(NetworkResponse::Reject(
+                "compact block missing index exceeds u16".into(),
+            ));
+        };
+        indices.push(idx);
+    }
     let block_hash = header_hash(&pending.header);
     peer_state.pending_compact = Some(pending);
     Ok(NetworkResponse::SendMessage(Box::new(
@@ -1568,15 +1604,24 @@ fn process_getutxoset_message(
         ));
     };
     match chain.stored_utxo_commitment(&getutxoset.block_hash) {
-        Ok(Some(commitment)) => Ok(NetworkResponse::SendMessage(Box::new(
-            NetworkMessage::UTXOSet(commons::UTXOSetMessage {
-                request_id: 0,
-                utxo_count: commitment.utxo_count,
-                is_complete: true,
-                chunk_id: None,
-                commitment,
-            }),
-        ))),
+        Ok(Some(commitment)) if commitment.block_height == getutxoset.height => {
+            Ok(NetworkResponse::SendMessage(Box::new(
+                NetworkMessage::UTXOSet(commons::UTXOSetMessage {
+                    request_id: 0,
+                    utxo_count: commitment.utxo_count,
+                    is_complete: true,
+                    chunk_id: None,
+                    commitment,
+                }),
+            )))
+        }
+        Ok(Some(_)) => Err(ProtocolError::Validation(
+            format!(
+                "stored UTXO set height does not match request for {}",
+                hex::encode(getutxoset.block_hash)
+            )
+            .into(),
+        )),
         Ok(None) => Err(ProtocolError::Validation(
             format!(
                 "no stored UTXO set for block {}",
@@ -1620,19 +1665,11 @@ fn process_getfilteredblock_message(
             "block filter is not available".into(),
         ));
     };
-    match chain.stored_block_filter(&getfiltered.block_hash) {
-        Ok(Some((header, filter))) => {
-            let commitment = chain
-                .stored_utxo_commitment(&getfiltered.block_hash)
-                .ok()
-                .flatten()
-                .unwrap_or(commons::UTXOCommitment {
-                    merkle_root: [0u8; 32],
-                    total_supply: 0,
-                    utxo_count: 0,
-                    block_height: 0,
-                    block_hash: getfiltered.block_hash,
-                });
+    match (
+        chain.stored_block_filter(&getfiltered.block_hash),
+        chain.stored_utxo_commitment(&getfiltered.block_hash),
+    ) {
+        (Ok(Some((header, filter))), Ok(Some(commitment))) => {
             Ok(NetworkResponse::SendMessage(Box::new(
                 NetworkMessage::FilteredBlock(commons::FilteredBlockMessage {
                     request_id: getfiltered.request_id,
@@ -1649,14 +1686,21 @@ fn process_getfilteredblock_message(
                 }),
             )))
         }
-        Ok(None) => Err(ProtocolError::Validation(
+        (Ok(None), _) => Err(ProtocolError::Validation(
             format!(
                 "no block filter for {}",
                 hex::encode(getfiltered.block_hash)
             )
             .into(),
         )),
-        Err(reason) => Err(ProtocolError::Validation(reason.into())),
+        (_, Ok(None)) => Err(ProtocolError::Validation(
+            format!(
+                "no stored UTXO set for block {}",
+                hex::encode(getfiltered.block_hash)
+            )
+            .into(),
+        )),
+        (Err(reason), _) | (_, Err(reason)) => Err(ProtocolError::Validation(reason.into())),
     }
 }
 
@@ -1672,15 +1716,21 @@ fn process_filteredblock_message(
         ));
     };
     let block_hash = header_hash(&filtered.header);
-    match chain.stored_block_filter(&block_hash) {
-        Ok(Some((_, local))) if filtered.bip158_filter.as_ref() == Some(&local) => {
+    match (
+        chain.stored_block_filter(&block_hash),
+        chain.stored_utxo_commitment(&block_hash),
+    ) {
+        (Ok(Some((_, local))), Ok(Some(commitment)))
+            if filtered.bip158_filter.as_ref() == Some(&local)
+                && filtered.commitment == commitment =>
+        {
             Ok(NetworkResponse::Ok)
         }
-        Ok(_) => Ok(NetworkResponse::Reject(format!(
+        (Ok(_), Ok(_)) => Ok(NetworkResponse::Reject(format!(
             "filtered block does not match the local filter for {}",
             hex::encode(block_hash)
         ))),
-        Err(reason) => Ok(NetworkResponse::Reject(reason)),
+        (Err(reason), _) | (_, Err(reason)) => Ok(NetworkResponse::Reject(reason)),
     }
 }
 
@@ -1707,19 +1757,15 @@ fn process_getbanlist_message(
 /// Process banlist message
 fn process_banlist_message(
     banlist: &commons::BanListMessage,
-    chain_access: Option<&dyn ChainStateAccess>,
+    _chain_access: Option<&dyn ChainStateAccess>,
 ) -> Result<NetworkResponse> {
-    if banlist.entries.is_empty() {
-        return Ok(NetworkResponse::Ok);
+    const MAX_BANLIST_ENTRIES: usize = 1000;
+    if banlist.entries.len() > MAX_BANLIST_ENTRIES {
+        return Ok(NetworkResponse::Reject(format!(
+            "Too many ban list entries (max {MAX_BANLIST_ENTRIES})"
+        )));
     }
-    let Some(chain) = chain_access else {
-        return Ok(NetworkResponse::Reject("ban path is not available".into()));
-    };
-    for entry in &banlist.entries {
-        if let Err(reason) = chain.apply_ban(entry) {
-            return Ok(NetworkResponse::Reject(reason));
-        }
-    }
+    // This crate has no ban-list verifier. The node owns trust and applies bans.
     Ok(NetworkResponse::Ok)
 }
 
@@ -1925,6 +1971,31 @@ fn compact_block_rebuilds_from_mempool_and_names_a_miss() {
 }
 
 #[cfg(test)]
+#[test]
+fn compact_block_rejects_more_than_65536_transactions() {
+    use crate::{BitcoinProtocolEngine, ProtocolVersion};
+    let engine = BitcoinProtocolEngine::new(ProtocolVersion::BitcoinV1).unwrap();
+    let mut peer = PeerState::new();
+    let cmpct = CmpctBlockMessage {
+        header: sample_header(),
+        nonce: 1,
+        short_ids: vec![[0u8; 6]; 65537],
+        prefilled_txs: Vec::new(),
+    };
+    let response = process_cmpctblock_message(
+        &engine,
+        &cmpct,
+        &mut peer,
+        None,
+        None,
+        None,
+        engine.get_config(),
+    )
+    .unwrap();
+    assert!(matches!(response, NetworkResponse::Reject(_)));
+}
+
+#[cfg(test)]
 struct WitnessMempool {
     tx: Transaction,
     witnesses: Vec<blvm_consensus::segwit::Witness>,
@@ -2067,6 +2138,7 @@ impl ChainStateAccess for BanBook {
 #[cfg(test)]
 #[test]
 fn ban_messages_list_and_apply_without_the_old_reject() {
+    // Kept as the library listing path. Incoming lists are no longer applied here.
     let book = BanBook {
         entries: std::sync::Mutex::new(Vec::new()),
     };
@@ -2101,7 +2173,8 @@ fn ban_messages_list_and_apply_without_the_old_reject() {
         Some(&book),
     )
     .unwrap();
-    assert_eq!(book.entries.lock().unwrap().as_slice(), &[entry]);
+    assert!(book.entries.lock().unwrap().is_empty());
+    let _ = entry;
     let none = process_getbanlist_message(
         &crate::commons::GetBanListMessage {
             request_id: 3,
@@ -2249,12 +2322,90 @@ fn utxo_and_filter_messages_use_the_stored_set() {
         other => panic!("expected a filter, got {other:?}"),
     };
     assert_eq!(sent_filter, vec![0x01, 0x02, 0x03]);
+    let sent_commitment = match process_getfilteredblock_message(
+        &crate::commons::GetFilteredBlockMessage {
+            request_id: 7,
+            block_hash: hash,
+            filter_preferences: crate::commons::FilterPreferences {
+                filter_ordinals: false,
+                filter_dust: false,
+                filter_brc20: false,
+                min_output_value: 0,
+            },
+            include_bip158_filter: true,
+        },
+        Some(&UtxoBook {
+            hash,
+            commitment: commitment.clone(),
+            header: sample_header(),
+            filter: vec![0x01, 0x02, 0x03],
+        }),
+    )
+    .unwrap()
+    {
+        NetworkResponse::SendMessage(message) => match *message {
+            NetworkMessage::FilteredBlock(msg) => msg.commitment,
+            other => panic!("expected a filtered block, got {other:?}"),
+        },
+        other => panic!("expected a filtered block, got {other:?}"),
+    };
+    assert_eq!(sent_commitment, commitment);
+
+    struct FilterWithoutCommitment {
+        hash: Hash,
+        header: BlockHeader,
+        filter: Vec<u8>,
+    }
+    impl ChainStateAccess for FilterWithoutCommitment {
+        fn has_object(&self, _hash: &Hash) -> bool {
+            false
+        }
+        fn get_object(&self, _hash: &Hash) -> Option<ChainObject> {
+            None
+        }
+        fn get_headers_for_locator(&self, _locator: &[Hash], _stop: &Hash) -> Vec<BlockHeader> {
+            Vec::new()
+        }
+        fn get_mempool_transactions(&self) -> Vec<Transaction> {
+            Vec::new()
+        }
+        fn stored_block_filter(
+            &self,
+            block_hash: &Hash,
+        ) -> std::result::Result<Option<(BlockHeader, Vec<u8>)>, String> {
+            if block_hash == &self.hash {
+                Ok(Some((self.header.clone(), self.filter.clone())))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+    let missing_commitment = process_getfilteredblock_message(
+        &crate::commons::GetFilteredBlockMessage {
+            request_id: 8,
+            block_hash: hash,
+            filter_preferences: crate::commons::FilterPreferences {
+                filter_ordinals: false,
+                filter_dust: false,
+                filter_brc20: false,
+                min_output_value: 0,
+            },
+            include_bip158_filter: true,
+        },
+        Some(&FilterWithoutCommitment {
+            hash,
+            header: sample_header(),
+            filter: vec![0x01],
+        }),
+    );
+    let err = missing_commitment.expect_err("a filter without a stored commitment is an error");
+    assert!(err.to_string().contains("no stored UTXO set"), "{err}");
 
     let header = sample_header();
     let stored_hash = header_hash(&header);
     let book = UtxoBook {
         hash: stored_hash,
-        commitment,
+        commitment: commitment.clone(),
         header: header.clone(),
         filter: vec![0x01, 0x02, 0x03],
     };
@@ -2279,7 +2430,7 @@ fn utxo_and_filter_messages_use_the_stored_set() {
     let bad = process_filteredblock_message(
         &crate::commons::FilteredBlockMessage {
             request_id: 7,
-            header,
+            header: header.clone(),
             commitment: book.commitment.clone(),
             transactions: Vec::new(),
             transaction_indices: Vec::new(),
@@ -2294,4 +2445,270 @@ fn utxo_and_filter_messages_use_the_stored_set() {
     )
     .unwrap();
     assert!(matches!(bad, NetworkResponse::Reject(_)));
+
+    let height_mismatch = process_getutxoset_message(
+        &crate::commons::GetUTXOSetMessage {
+            height: 11,
+            block_hash: hash,
+        },
+        Some(&UtxoBook {
+            hash,
+            commitment: commitment.clone(),
+            header: sample_header(),
+            filter: vec![0x01],
+        }),
+    );
+    let err = height_mismatch.expect_err("a stored set at another height is rejected");
+    assert!(err.to_string().contains("height does not match"), "{err}");
+
+    let mut other_commitment = commitment.clone();
+    other_commitment.merkle_root = [0xee; 32];
+    let commitment_mismatch = process_filteredblock_message(
+        &crate::commons::FilteredBlockMessage {
+            request_id: 7,
+            header: header.clone(),
+            commitment: other_commitment,
+            transactions: Vec::new(),
+            transaction_indices: Vec::new(),
+            spam_summary: crate::commons::SpamSummary {
+                filtered_count: 0,
+                filtered_value: 0,
+                filter_reasons: 0,
+            },
+            bip158_filter: Some(vec![0x01, 0x02, 0x03]),
+        },
+        Some(&book),
+    )
+    .unwrap();
+    assert!(matches!(commitment_mismatch, NetworkResponse::Reject(_)));
+}
+
+#[cfg(test)]
+fn sample_version(relay: bool) -> VersionMessage {
+    VersionMessage {
+        version: 70016,
+        services: 1,
+        timestamp: 1_700_000_000,
+        addr_recv: NetworkAddress {
+            services: 1,
+            ip: [0u8; 16],
+            port: 8333,
+            time: 0,
+        },
+        addr_from: NetworkAddress {
+            services: 1,
+            ip: [0u8; 16],
+            port: 8333,
+            time: 0,
+        },
+        nonce: 1,
+        user_agent: "/test/".to_string(),
+        start_height: 0,
+        relay,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn version_relay_false_is_stored() {
+    let engine = crate::BitcoinProtocolEngine::new(crate::ProtocolVersion::BitcoinV1).unwrap();
+    let mut peer = PeerState::new();
+    process_network_message(
+        &engine,
+        &NetworkMessage::Version(sample_version(false)),
+        &mut peer,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(!peer.relay_tx);
+}
+
+#[cfg(test)]
+#[test]
+fn repeated_addr_messages_stay_within_the_configured_cap() {
+    let engine = crate::BitcoinProtocolEngine::new(crate::ProtocolVersion::BitcoinV1).unwrap();
+    let max = engine.get_config().network_limits.max_addr_addresses;
+    let mut peer = PeerState::new();
+    let batch = |start: u16| {
+        (0..max)
+            .map(|i| NetworkAddress {
+                services: 1,
+                ip: [0u8; 16],
+                port: start.wrapping_add(i as u16),
+                time: 0,
+            })
+            .collect::<Vec<_>>()
+    };
+    process_network_message(
+        &engine,
+        &NetworkMessage::Addr(AddrMessage {
+            addresses: batch(1),
+        }),
+        &mut peer,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    process_network_message(
+        &engine,
+        &NetworkMessage::Addr(AddrMessage {
+            addresses: batch(2_000),
+        }),
+        &mut peer,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(peer.known_addresses.len(), max);
+    assert_eq!(peer.known_addresses[0].port, 2_000);
+}
+
+#[cfg(test)]
+#[test]
+fn banlist_cap_and_a_present_signature_do_not_apply_bans() {
+    let book = BanBook {
+        entries: std::sync::Mutex::new(Vec::new()),
+    };
+    let entry = crate::commons::BanEntry {
+        ip: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 1, 2, 3, 4],
+        score: 100,
+        reason: 1,
+        timestamp: 1_700_000_000,
+        signature: None,
+    };
+    let signed = process_banlist_message(
+        &crate::commons::BanListMessage {
+            request_id: 4,
+            entries: vec![entry.clone()],
+            list_signature: Some(vec![0x30, 0x01]),
+        },
+        Some(&book),
+    )
+    .unwrap();
+    assert!(matches!(signed, NetworkResponse::Ok));
+    assert!(book.entries.lock().unwrap().is_empty());
+
+    let too_many = process_banlist_message(
+        &crate::commons::BanListMessage {
+            request_id: 5,
+            entries: vec![entry; 1001],
+            list_signature: None,
+        },
+        Some(&book),
+    )
+    .unwrap();
+    assert!(matches!(too_many, NetworkResponse::Reject(_)));
+    assert!(book.entries.lock().unwrap().is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn compact_block_rejects_an_empty_or_over_limit_transaction_count() {
+    let engine = crate::BitcoinProtocolEngine::new(crate::ProtocolVersion::BitcoinV1).unwrap();
+    let mut peer = PeerState::new();
+    let empty = CmpctBlockMessage {
+        header: sample_header(),
+        nonce: 1,
+        short_ids: Vec::new(),
+        prefilled_txs: Vec::new(),
+    };
+    let response = process_cmpctblock_message(
+        &engine,
+        &empty,
+        &mut peer,
+        None,
+        None,
+        None,
+        engine.get_config(),
+    )
+    .unwrap();
+    assert!(matches!(response, NetworkResponse::Reject(_)));
+
+    let over_limit = CmpctBlockMessage {
+        header: sample_header(),
+        nonce: 1,
+        short_ids: vec![[0u8; 6]; engine.get_config().validation.max_txs_per_block + 1],
+        prefilled_txs: Vec::new(),
+    };
+    let response = process_cmpctblock_message(
+        &engine,
+        &over_limit,
+        &mut peer,
+        None,
+        None,
+        None,
+        engine.get_config(),
+    )
+    .unwrap();
+    assert!(matches!(response, NetworkResponse::Reject(_)));
+}
+
+#[cfg(all(
+    test,
+    feature = "bip324",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn version_records_a_v2_responder_only_when_both_sides_advertise_it() {
+    let mut engine = crate::BitcoinProtocolEngine::new(crate::ProtocolVersion::BitcoinV1).unwrap();
+    let mut version = sample_version(true);
+    version.services = crate::service_flags::standard::NODE_V2_TRANSPORT;
+
+    let mut peer = PeerState::new();
+    process_network_message(
+        &engine,
+        &NetworkMessage::Version(version.clone()),
+        &mut peer,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(peer.v2_handshake.is_none());
+
+    engine.get_config_mut().service_flags.node_v2_transport = true;
+    process_network_message(
+        &engine,
+        &NetworkMessage::Version(version),
+        &mut peer,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let stored = peer.v2_handshake.take().expect("v2 responder");
+    let mut responder =
+        std::sync::Arc::try_unwrap(stored).unwrap_or_else(|_| panic!("unique handshake"));
+    let magic = engine.get_network_params().magic_bytes;
+    let (opening, initiator) = crate::v2_transport::V2Handshake::new_initiator_with_magic(magic);
+    let (reply, mut responder_transport) = responder.process_initiator_message(&opening).unwrap();
+    let mut initiator_transport = initiator.complete_handshake(&reply).unwrap();
+    let packet = initiator_transport.encrypt(b"ping").unwrap();
+    assert_eq!(responder_transport.decrypt(&packet).unwrap(), b"ping");
+
+    let mut peer = PeerState::new();
+    let mut version = sample_version(true);
+    version.services = crate::service_flags::standard::NODE_V2_TRANSPORT;
+    process_network_message(
+        &engine,
+        &NetworkMessage::Version(version),
+        &mut peer,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let stored = peer.v2_handshake.take().expect("v2 responder");
+    let mut responder =
+        std::sync::Arc::try_unwrap(stored).unwrap_or_else(|_| panic!("unique handshake"));
+    let (opening, initiator) =
+        crate::v2_transport::V2Handshake::new_initiator_with_magic([0xfa, 0xbf, 0xb5, 0xda]);
+    let (reply, mut responder_transport) = responder.process_initiator_message(&opening).unwrap();
+    let mut initiator_transport = initiator.complete_handshake(&reply).unwrap();
+    let packet = initiator_transport.encrypt(b"ping").unwrap();
+    assert!(responder_transport.decrypt(&packet).is_err());
 }

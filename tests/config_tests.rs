@@ -65,6 +65,21 @@ fn test_service_flags_config() {
     ));
 }
 
+#[cfg(feature = "bip324")]
+#[test]
+fn node_v2_transport_is_advertised_only_when_enabled() {
+    let mut protocol_config = ProtocolConfig::default();
+    assert!(!service_flags::has_flag(
+        protocol_config.get_service_flags(),
+        service_flags::standard::NODE_V2_TRANSPORT
+    ));
+    protocol_config.service_flags.node_v2_transport = true;
+    assert!(service_flags::has_flag(
+        protocol_config.get_service_flags(),
+        service_flags::standard::NODE_V2_TRANSPORT
+    ));
+}
+
 #[test]
 fn test_protocol_features_config() {
     let config = ProtocolFeaturesConfig::default();

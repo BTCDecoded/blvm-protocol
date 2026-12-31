@@ -29,8 +29,15 @@ pub fn v1_version_prefix(magic: [u8; 4]) -> [u8; 16] {
     prefix
 }
 
+fn zeroize_bytes(buf: &mut [u8]) {
+    for byte in buf.iter_mut() {
+        *byte = 0;
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Keys derived from one ECDH shared secret.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SessionKeys {
     pub initiator_l: [u8; 32],
     pub initiator_p: [u8; 32],
@@ -39,6 +46,26 @@ pub struct SessionKeys {
     pub send_garbage_terminator: [u8; 16],
     pub recv_garbage_terminator: [u8; 16],
     pub session_id: [u8; 32],
+}
+
+impl std::fmt::Debug for SessionKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionKeys")
+            .field("session_id", &self.session_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for SessionKeys {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.initiator_l);
+        zeroize_bytes(&mut self.initiator_p);
+        zeroize_bytes(&mut self.responder_l);
+        zeroize_bytes(&mut self.responder_p);
+        zeroize_bytes(&mut self.send_garbage_terminator);
+        zeroize_bytes(&mut self.recv_garbage_terminator);
+        zeroize_bytes(&mut self.session_id);
+    }
 }
 
 /// Outbound length and content ciphers.
@@ -67,6 +94,14 @@ pub struct V2Session {
     pub recv_garbage_terminator: [u8; 16],
 }
 
+impl Drop for V2Session {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.session_id);
+        zeroize_bytes(&mut self.send_garbage_terminator);
+        zeroize_bytes(&mut self.recv_garbage_terminator);
+    }
+}
+
 /// Initiator state after the ellswift and garbage have been chosen.
 pub struct InitiatorPending {
     private_key: [u8; 32],
@@ -93,6 +128,22 @@ pub enum V2Handshake {
         initiator_ellswift: Option<[u8; 64]>,
         magic: [u8; 4],
     },
+}
+
+impl Drop for V2Handshake {
+    fn drop(&mut self) {
+        match self {
+            Self::Initiator { private_key, .. } | Self::Responder { private_key, .. } => {
+                zeroize_bytes(private_key);
+            }
+        }
+    }
+}
+
+impl Drop for InitiatorPending {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.private_key);
+    }
 }
 
 struct FsChaCha20 {
@@ -151,6 +202,21 @@ fn chacha20_block(key: &[u8; 32], nonce: &[u8; 12], counter: u32) -> [u8; 64] {
         out[4 * i..4 * i + 4].copy_from_slice(&word.to_le_bytes());
     }
     out
+}
+
+impl Drop for FsChaCha20 {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.key);
+        for byte in &mut self.keystream {
+            *byte = 0;
+        }
+    }
+}
+
+impl Drop for FsChaCha20Poly1305 {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.key);
+    }
 }
 
 impl FsChaCha20 {
@@ -470,8 +536,22 @@ impl V2Session {
     }
 
     /// Separate the directions so a reader and a writer can own one each.
-    pub fn split(self) -> (V2Send, V2Recv) {
-        (self.transport.send, self.transport.recv)
+    pub fn split(mut self) -> (V2Send, V2Recv) {
+        let send = std::mem::replace(
+            &mut self.transport.send,
+            V2Send {
+                send_l: FsChaCha20::new([0u8; 32]),
+                send_p: FsChaCha20Poly1305::new([0u8; 32]),
+            },
+        );
+        let recv = std::mem::replace(
+            &mut self.transport.recv,
+            V2Recv {
+                recv_l: FsChaCha20::new([0u8; 32]),
+                recv_p: FsChaCha20Poly1305::new([0u8; 32]),
+            },
+        );
+        (send, recv)
     }
 }
 
@@ -741,11 +821,11 @@ fn write_handshake_packets(
 }
 
 /// Packets after the garbage terminator. Decoys are skipped. Only the first packet uses `garbage` as associated data.
-pub fn take_version_packet(
+pub fn take_version_packet<'a>(
     session: &mut V2Session,
-    mut bytes: &[u8],
+    mut bytes: &'a [u8],
     garbage: &[u8],
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, &'a [u8])> {
     let mut first = true;
     loop {
         if bytes.len() < 3 + 1 + 16 {
@@ -764,10 +844,7 @@ pub fn take_version_packet(
         }
         bytes = &bytes[total..];
         if !ignore {
-            if !bytes.is_empty() {
-                return Err(protocol_err("bytes follow the version packet"));
-            }
-            return Ok(contents);
+            return Ok((contents, bytes));
         }
     }
 }
@@ -936,11 +1013,14 @@ mod tests {
             .unwrap();
         let mut initiator = initiator_session(&pending, &wire[..64], regtest).unwrap();
         let packets = &wire[64 + 2 + 16..];
-        let version = take_version_packet(&mut initiator, packets, b"rg").unwrap();
+        let (version, leftover) = take_version_packet(&mut initiator, packets, b"rg").unwrap();
         assert_eq!(version, b"resp-version");
+        assert!(leftover.is_empty());
         let tail = append_handshake(&mut initiator, b"ig", &[b"\x00"], b"init-version").unwrap();
-        let version = take_version_packet(&mut responder_session, &tail[16..], b"ig").unwrap();
+        let (version, leftover) =
+            take_version_packet(&mut responder_session, &tail[16..], b"ig").unwrap();
         assert_eq!(version, b"init-version");
+        assert!(leftover.is_empty());
         let next = initiator.encrypt(b"ping").unwrap();
         assert_eq!(responder_session.decrypt(&next).unwrap(), b"ping");
 
@@ -996,6 +1076,29 @@ mod tests {
         let mut initiator_transport = initiator.complete_handshake(&reply).unwrap();
         let packet = initiator_transport.encrypt(b"ping").unwrap();
         assert!(mainnet_transport.decrypt(&packet).is_err());
+    }
+
+    #[test]
+    fn session_keys_debug_omits_key_material() {
+        let keys = session_keys(&[7u8; 32], true, MAINNET_MAGIC);
+        let text = format!("{keys:?}");
+        assert!(text.contains("session_id"));
+        assert!(!text.contains(&hex::encode(keys.initiator_l)));
+        assert!(!text.contains(&hex::encode(keys.responder_p)));
+    }
+
+    #[test]
+    fn take_version_packet_returns_bytes_after_the_version() {
+        let regtest = [0xfa, 0xbf, 0xb5, 0xda];
+        let (opening, pending) = begin_initiator(b"ig").unwrap();
+        let responder = responder_accept(&opening[..64], b"rg", regtest).unwrap();
+        let (wire, _) = responder.send_version(b"resp-version").unwrap();
+        let mut initiator = initiator_session(&pending, &wire[..64], regtest).unwrap();
+        let mut packets = wire[64 + 2 + 16..].to_vec();
+        packets.extend_from_slice(b"TAIL");
+        let (version, leftover) = take_version_packet(&mut initiator, &packets, b"rg").unwrap();
+        assert_eq!(version, b"resp-version");
+        assert_eq!(leftover, b"TAIL");
     }
 
     fn hex32(s: &str) -> [u8; 32] {

@@ -231,7 +231,8 @@ pub fn deserialize_cfilter(data: &[u8]) -> crate::Result<(u8, Hash, Vec<u8>)> {
     let mut offset = 1;
     let block_hash = read_hash(data, &mut offset)?;
     let mut cursor = std::io::Cursor::new(&data[offset..]);
-    let len = crate::varint::read_varint(&mut cursor)? as usize;
+    let len = usize::try_from(crate::varint::read_varint(&mut cursor)?)
+        .map_err(|_| wire_err("cfilter length out of range"))?;
     offset += cursor.position() as usize;
     let end = offset
         .checked_add(len)
@@ -291,12 +292,17 @@ pub fn deserialize_cfheaders(data: &[u8]) -> crate::Result<(u8, Hash, Hash, Vec<
     let stop_hash = read_hash(data, &mut offset)?;
     let prev_header = read_hash(data, &mut offset)?;
     let mut cursor = std::io::Cursor::new(&data[offset..]);
-    let count = crate::varint::read_varint(&mut cursor)? as usize;
+    let count = usize::try_from(crate::varint::read_varint(&mut cursor)?)
+        .map_err(|_| wire_err("cfheaders count out of range"))?;
     if count > 2000 {
         return Err(wire_err("cfheaders count exceeds 2000"));
     }
     offset += cursor.position() as usize;
-    let mut hashes = Vec::with_capacity(count);
+    let remaining = data.len().saturating_sub(offset);
+    if count > remaining / 32 {
+        return Err(wire_err("cfheaders truncated"));
+    }
+    let mut hashes = Vec::with_capacity(count.min(remaining / 32));
     for _ in 0..count {
         hashes.push(read_hash(data, &mut offset)?);
     }
@@ -350,9 +356,14 @@ pub fn deserialize_cfcheckpt(data: &[u8]) -> crate::Result<(u8, Hash, Vec<Hash>)
     let mut offset = 1;
     let stop_hash = read_hash(data, &mut offset)?;
     let mut cursor = std::io::Cursor::new(&data[offset..]);
-    let count = crate::varint::read_varint(&mut cursor)? as usize;
+    let count = usize::try_from(crate::varint::read_varint(&mut cursor)?)
+        .map_err(|_| wire_err("cfcheckpt count out of range"))?;
     offset += cursor.position() as usize;
-    let mut headers = Vec::with_capacity(count.min(1000));
+    let remaining = data.len().saturating_sub(offset);
+    if count > remaining / 32 {
+        return Err(wire_err("cfcheckpt truncated"));
+    }
+    let mut headers = Vec::with_capacity(count.min(remaining / 32));
     for _ in 0..count {
         headers.push(read_hash(data, &mut offset)?);
     }
@@ -400,6 +411,27 @@ mod tests {
         payload.extend(std::iter::repeat(0u8).take(2001 * 32));
         let err = deserialize_cfheaders(&payload).unwrap_err();
         assert!(err.to_string().contains("2000"), "{err}");
+    }
+
+    #[test]
+    fn cfcheckpt_accepts_more_than_2000_headers_and_rejects_a_short_count() {
+        let headers: Vec<Hash> = (0..2001u32)
+            .map(|i| {
+                let mut hash = [0u8; 32];
+                hash[..4].copy_from_slice(&i.to_le_bytes());
+                hash
+            })
+            .collect();
+        let wire = serialize_cfcheckpt(0, &[0x11; 32], &headers).unwrap();
+        let (_, _, decoded) = deserialize_cfcheckpt(&wire).unwrap();
+        assert_eq!(decoded.len(), 2001);
+
+        let mut short = vec![0u8];
+        short.extend_from_slice(&[0x11; 32]);
+        crate::varint::write_varint(&mut short, 3).unwrap();
+        short.extend_from_slice(&[0u8; 32]);
+        let err = deserialize_cfcheckpt(&short).unwrap_err();
+        assert!(err.to_string().contains("truncated"), "{err}");
     }
 
     #[test]

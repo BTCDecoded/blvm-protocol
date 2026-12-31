@@ -29,7 +29,7 @@ Each chunk request asks for 1024 coins. The receiver drops the chunk after the c
 
 `hash_serialized_3` sorts by txid then vout and hashes the Core `TxOutSer` layout. It has not been checked against a live `gettxoutsetinfo` result.
 
-The `utxo-proof-verification` feature is a separate path. When that feature is enabled, `execute_initial_sync` returns after `accept_commitment_proofs` and does not download the set. The default build leaves that feature off.
+The `utxo-proof-verification` feature is a separate path. When that feature is enabled and the consensus result carries per-UTXO proofs, `execute_initial_sync` checks those proofs with `accept_commitment_proofs`. An empty proof list falls through to the full-set download. `accept_commitment_proofs` still rejects an empty list when it is called directly. The default build leaves that feature off.
 
 ### Pinned hash
 
@@ -99,4 +99,4 @@ The live UTXO set is the chain tip. This node cannot rebuild the set at an arbit
 - Tip minus 6 is checked when a stored commitment exists at that header. It is not a historical UTXO rebuild. The served snapshot is checked at its own height while the overlay is on.
 - A node whose engine validation is already past the snapshot does not compare MuHash. It does not serve that snapshot.
 - Genesis mode does not start IBD.
-- Enabling `utxo-proof-verification` skips the full-set download.
+- Enabling `utxo-proof-verification` checks per-UTXO proofs only when the consensus result includes them. An empty proof list still downloads the full set.

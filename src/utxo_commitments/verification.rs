@@ -215,18 +215,16 @@ pub fn verify_forward_consistency(
     expected_height_increase: Natural,
 ) -> UtxoCommitmentResult<bool> {
     // Verify height progression
-    if new_commitment.block_height != initial_commitment.block_height + expected_height_increase {
+    let expected_height = initial_commitment
+        .block_height
+        .checked_add(expected_height_increase)
+        .ok_or_else(|| {
+            UtxoCommitmentError::VerificationFailed("Height increase overflow".to_string())
+        })?;
+    if new_commitment.block_height != expected_height {
         return Err(UtxoCommitmentError::VerificationFailed(format!(
             "Height mismatch: initial {}, new {}, expected increase {}",
             initial_commitment.block_height, new_commitment.block_height, expected_height_increase
-        )));
-    }
-
-    // Verify supply progression (should only increase or stay same, never decrease)
-    if new_commitment.total_supply < initial_commitment.total_supply {
-        return Err(UtxoCommitmentError::VerificationFailed(format!(
-            "Supply decreased: initial {}, new {}",
-            initial_commitment.total_supply, new_commitment.total_supply
         )));
     }
 
@@ -296,7 +294,9 @@ pub fn mainnet_assumeutxo_pin(height: u64) -> Option<&'static AssumeUtxoPin> {
 /// of the serialized uint256, which is the byte string passed here. The
 /// returned bytes are Core display order (reversed digest), matching
 /// `chainparams.cpp` literals. This does not hash MuHash.
-pub fn hash_serialized_3(coins: &[([u8; 32], u32, u32, bool, i64, &[u8])]) -> [u8; 32] {
+pub fn hash_serialized_3(
+    coins: &[([u8; 32], u32, u32, bool, i64, &[u8])],
+) -> UtxoCommitmentResult<[u8; 32]> {
     let mut order: Vec<usize> = (0..coins.len()).collect();
     order.sort_by(|&a, &b| {
         coins[a]
@@ -307,11 +307,9 @@ pub fn hash_serialized_3(coins: &[([u8; 32], u32, u32, bool, i64, &[u8])]) -> [u
     let mut writer = OrderedHashSerialized3::new();
     for index in order {
         let (txid, vout, height, coinbase, amount, script) = coins[index];
-        writer
-            .push(txid, vout, height, coinbase, amount, script)
-            .expect("sorted coins are in cursor order");
+        writer.push(txid, vout, height, coinbase, amount, script)?;
     }
-    writer.finish()
+    Ok(writer.finish())
 }
 
 /// Streaming `hash_serialized_3`. Coins must already be in Core cursor order.
@@ -398,17 +396,26 @@ fn write_compact_size(len: usize, out: &mut Vec<u8>) {
 }
 
 /// `block_header_hash` is internal byte order. Pin strings are Core display order.
-pub fn internal_block_hash_matches_display(internal: &[u8; 32], display_hex: &str) -> bool {
-    let mut display = display_hash_bytes(display_hex);
+pub fn internal_block_hash_matches_display(
+    internal: &[u8; 32],
+    display_hex: &str,
+) -> UtxoCommitmentResult<bool> {
+    let mut display = display_hash_bytes(display_hex)?;
     display.reverse();
-    display == *internal
+    Ok(display == *internal)
 }
 
-pub fn display_hash_bytes(hex_display: &str) -> [u8; 32] {
-    let bytes = hex::decode(hex_display).expect("assumeutxo pin hex");
+pub fn display_hash_bytes(hex_display: &str) -> UtxoCommitmentResult<[u8; 32]> {
+    let bytes = hex::decode(hex_display)
+        .map_err(|e| UtxoCommitmentError::VerificationFailed(format!("assumeutxo pin hex: {e}")))?;
+    if bytes.len() != 32 {
+        return Err(UtxoCommitmentError::VerificationFailed(
+            "assumeutxo pin hex must be 32 bytes".to_string(),
+        ));
+    }
     let mut out = [0u8; 32];
     out.copy_from_slice(&bytes);
-    out
+    Ok(out)
 }
 
 /// Same height, block hash, root, count, and supply.
@@ -434,7 +441,7 @@ pub fn accept_snapshot_hash(
     peers_agreed: bool,
 ) -> UtxoCommitmentResult<&'static str> {
     if let Some(pin) = mainnet_assumeutxo_pin(height) {
-        let expected = display_hash_bytes(pin.hash_serialized_display);
+        let expected = display_hash_bytes(pin.hash_serialized_display)?;
         if hash_serialized_display != &expected {
             return Err(UtxoCommitmentError::VerificationFailed(format!(
                 "hash_serialized_3 at height {height} does not match the release pin"

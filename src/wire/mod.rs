@@ -20,6 +20,19 @@ use std::sync::Arc;
 mod frame_header;
 pub use frame_header::{MAX_MESSAGE_PAYLOAD, MESSAGE_HEADER_SIZE, calculate_checksum};
 
+fn wire_count(count: u64, label: &str) -> Result<usize> {
+    usize::try_from(count).map_err(|_| {
+        ProtocolError::Consensus(ConsensusError::Serialization(Cow::Owned(format!(
+            "{label} count out of range"
+        ))))
+    })
+}
+
+fn bounded_capacity(count: usize, remaining: usize, min_item: usize) -> usize {
+    let fit = remaining.checked_div(min_item.max(1)).unwrap_or(0);
+    count.min(fit)
+}
+
 /// Serialize a network message to Bitcoin P2P wire format
 pub fn serialize_message(message: &NetworkMessage, magic_bytes: [u8; 4]) -> Result<Vec<u8>> {
     use crate::network::*;
@@ -381,7 +394,12 @@ pub fn deserialize_version(data: &[u8]) -> Result<crate::network::VersionMessage
             Cow::Owned("User agent too long".to_string()),
         )));
     }
-    let mut user_agent_bytes = vec![0u8; user_agent_len as usize];
+    let user_agent_len = usize::try_from(user_agent_len).map_err(|_| {
+        ProtocolError::Consensus(ConsensusError::Serialization(Cow::Owned(
+            "User agent length out of range".to_string(),
+        )))
+    })?;
+    let mut user_agent_bytes = vec![0u8; user_agent_len];
     cursor.read_exact(&mut user_agent_bytes).map_err(|e| {
         ProtocolError::Consensus(ConsensusError::Serialization(Cow::Owned(format!(
             "Failed to read user_agent: {e}"
@@ -445,14 +463,15 @@ pub fn deserialize_addr(data: &[u8]) -> Result<crate::network::AddrMessage> {
     use std::io::Read;
 
     let mut cursor = std::io::Cursor::new(data);
-    let count = read_varint(&mut cursor)?;
+    let count = wire_count(read_varint(&mut cursor)?, "Addr")?;
     if count > 1000 {
         return Err(ProtocolError::Consensus(ConsensusError::Serialization(
             Cow::Owned("Too many addresses in addr".to_string()),
         )));
     }
 
-    let mut addresses = Vec::with_capacity(count as usize);
+    let remaining = data.len().saturating_sub(cursor.position() as usize);
+    let mut addresses = Vec::with_capacity(bounded_capacity(count, remaining, 30));
     for _ in 0..count {
         let mut time_bytes = [0u8; 4];
         cursor.read_exact(&mut time_bytes).map_err(|e| {
@@ -529,14 +548,15 @@ pub fn deserialize_addrv2(data: &[u8]) -> Result<crate::network::AddrV2Message> 
     let mut cursor = Cursor::new(data);
 
     // CompactSize: number of addresses
-    let count = read_varint(&mut cursor)?;
+    let count = wire_count(read_varint(&mut cursor)?, "AddrV2")?;
     if count > 1000 {
         return Err(ProtocolError::Consensus(ConsensusError::Serialization(
             Cow::Owned("Too many addresses in addrv2".to_string()),
         )));
     }
 
-    let mut addresses = Vec::with_capacity(count as usize);
+    let remaining = data.len().saturating_sub(cursor.position() as usize);
+    let mut addresses = Vec::with_capacity(bounded_capacity(count, remaining, 8));
 
     // Deserialize each address
     for _ in 0..count {
@@ -637,7 +657,7 @@ pub fn deserialize_inv(data: &[u8]) -> Result<crate::network::InvMessage> {
 
     let mut cursor = Cursor::new(data);
 
-    let count = read_varint(&mut cursor)? as usize;
+    let count = wire_count(read_varint(&mut cursor)?, "Inv")?;
 
     // Sanity check (max 50000 inventory items per message)
     if count > 50000 {
@@ -646,7 +666,8 @@ pub fn deserialize_inv(data: &[u8]) -> Result<crate::network::InvMessage> {
         )));
     }
 
-    let mut inventory = Vec::with_capacity(count);
+    let remaining = data.len().saturating_sub(cursor.position() as usize);
+    let mut inventory = Vec::with_capacity(bounded_capacity(count, remaining, 36));
 
     for _ in 0..count {
         let mut type_bytes = [0u8; 4];
@@ -697,7 +718,7 @@ pub fn deserialize_getdata(data: &[u8]) -> Result<crate::network::GetDataMessage
 
     let mut cursor = Cursor::new(data);
 
-    let count = read_varint(&mut cursor)? as usize;
+    let count = wire_count(read_varint(&mut cursor)?, "GetData")?;
 
     if count > 50000 {
         return Err(ProtocolError::Consensus(ConsensusError::Serialization(
@@ -705,7 +726,8 @@ pub fn deserialize_getdata(data: &[u8]) -> Result<crate::network::GetDataMessage
         )));
     }
 
-    let mut inventory = Vec::with_capacity(count);
+    let remaining = data.len().saturating_sub(cursor.position() as usize);
+    let mut inventory = Vec::with_capacity(bounded_capacity(count, remaining, 36));
 
     for _ in 0..count {
         let mut type_bytes = [0u8; 4];
@@ -775,7 +797,7 @@ pub fn deserialize_getheaders(data: &[u8]) -> Result<crate::network::GetHeadersM
     let version = i32::from_le_bytes(version_bytes) as u32;
 
     // Hash count (varint)
-    let hash_count = read_varint(&mut cursor)? as usize;
+    let hash_count = wire_count(read_varint(&mut cursor)?, "GetHeaders")?;
 
     // Sanity check on hash count
     if hash_count > 2000 {
@@ -785,7 +807,8 @@ pub fn deserialize_getheaders(data: &[u8]) -> Result<crate::network::GetHeadersM
     }
 
     // Block locator hashes
-    let mut block_locator_hashes = Vec::with_capacity(hash_count);
+    let remaining = data.len().saturating_sub(cursor.position() as usize);
+    let mut block_locator_hashes = Vec::with_capacity(bounded_capacity(hash_count, remaining, 32));
     for _ in 0..hash_count {
         let mut hash = [0u8; 32];
         std::io::Read::read_exact(&mut cursor, &mut hash).map_err(|e| {
@@ -854,7 +877,7 @@ pub fn deserialize_headers(data: &[u8]) -> Result<crate::network::HeadersMessage
     let mut cursor = Cursor::new(data);
 
     // Header count (varint)
-    let header_count = read_varint(&mut cursor)? as usize;
+    let header_count = wire_count(read_varint(&mut cursor)?, "Headers")?;
 
     // Sanity check on header count (max 2000 per Bitcoin protocol)
     if header_count > 2000 {
@@ -863,7 +886,8 @@ pub fn deserialize_headers(data: &[u8]) -> Result<crate::network::HeadersMessage
         )));
     }
 
-    let mut headers = Vec::with_capacity(header_count);
+    let remaining = data.len().saturating_sub(cursor.position() as usize);
+    let mut headers = Vec::with_capacity(bounded_capacity(header_count, remaining, 81));
 
     for _ in 0..header_count {
         // version (4 bytes LE)
@@ -1096,13 +1120,14 @@ pub fn deserialize_getblocks(data: &[u8]) -> Result<crate::network::GetBlocksMes
     let version = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
     cursor.set_position(4);
 
-    let count = read_varint(&mut cursor)? as usize;
+    let count = wire_count(read_varint(&mut cursor)?, "GetBlocks")?;
     if count > 101 {
         return Err(ProtocolError::Consensus(ConsensusError::Serialization(
             Cow::Owned("GetBlocks locator too long".to_string()),
         )));
     }
-    let mut block_locator_hashes = Vec::with_capacity(count);
+    let remaining = data.len().saturating_sub(cursor.position() as usize);
+    let mut block_locator_hashes = Vec::with_capacity(bounded_capacity(count, remaining, 32));
     for _ in 0..count {
         let mut hash = [0u8; 32];
         cursor.read_exact(&mut hash).map_err(|e| {
@@ -1157,7 +1182,7 @@ pub fn deserialize_notfound(data: &[u8]) -> Result<crate::network::NotFoundMessa
 
     let mut cursor = Cursor::new(data);
 
-    let count = read_varint(&mut cursor)? as usize;
+    let count = wire_count(read_varint(&mut cursor)?, "NotFound")?;
 
     if count > 50000 {
         return Err(ProtocolError::Consensus(ConsensusError::Serialization(
@@ -1165,7 +1190,8 @@ pub fn deserialize_notfound(data: &[u8]) -> Result<crate::network::NotFoundMessa
         )));
     }
 
-    let mut inventory = Vec::with_capacity(count);
+    let remaining = data.len().saturating_sub(cursor.position() as usize);
+    let mut inventory = Vec::with_capacity(bounded_capacity(count, remaining, 36));
 
     for _ in 0..count {
         let mut type_bytes = [0u8; 4];
@@ -1213,7 +1239,11 @@ pub fn deserialize_reject(data: &[u8]) -> Result<crate::network::RejectMessage> 
     use crate::varint::read_varint;
 
     let mut cursor = std::io::Cursor::new(data);
-    let msg_len = read_varint(&mut cursor)? as usize;
+    let msg_len = usize::try_from(read_varint(&mut cursor)?).map_err(|_| {
+        ProtocolError::Consensus(ConsensusError::Serialization(Cow::Owned(
+            "Reject message length out of range".to_string(),
+        )))
+    })?;
     if msg_len > 12 {
         return Err(ProtocolError::Consensus(ConsensusError::Serialization(
             Cow::Owned("Reject message field too long".to_string()),
@@ -1305,6 +1335,11 @@ pub fn serialize_cmpctblock(cb: &crate::network::CmpctBlockMessage) -> Result<Ve
     let mut last_index = -1i64;
     for pt in &cb.prefilled_txs {
         let diff = (pt.index as i64) - last_index - 1;
+        if diff < 0 {
+            return Err(ProtocolError::Consensus(ConsensusError::Serialization(
+                Cow::Owned("CmpctBlock prefilled indices must be strictly increasing".to_string()),
+            )));
+        }
         write_varint(&mut buf, diff as u64)?;
         last_index = pt.index as i64;
         let tx_bytes = match &pt.witness {
@@ -1380,7 +1415,9 @@ pub fn deserialize_cmpctblock(data: &[u8]) -> Result<crate::network::CmpctBlockM
             "CmpctBlock prefilled count out of range".to_string(),
         )))
     })?;
-    let mut prefilled_txs = Vec::with_capacity(prefilled_len);
+    let rem_after_prefilled = data.len().saturating_sub(88 + cursor.position() as usize);
+    let mut prefilled_txs =
+        Vec::with_capacity(bounded_capacity(prefilled_len, rem_after_prefilled, 1));
     let mut last_index: i64 = -1;
     let mut pos;
     for _ in 0..prefilled_len {
@@ -1467,13 +1504,14 @@ pub fn deserialize_getblocktxn(data: &[u8]) -> Result<crate::network::GetBlockTx
     let mut block_hash = [0u8; 32];
     block_hash.copy_from_slice(&data[0..32]);
     let mut cursor = std::io::Cursor::new(&data[32..]);
-    let count = read_varint(&mut cursor)? as usize;
+    let count = wire_count(read_varint(&mut cursor)?, "GetBlockTxn")?;
     if count > 50000 {
         return Err(ProtocolError::Consensus(ConsensusError::Serialization(
             Cow::Owned("GetBlockTxn too many indices".to_string()),
         )));
     }
-    let mut indices = Vec::with_capacity(count);
+    let remaining = data.len().saturating_sub(32 + cursor.position() as usize);
+    let mut indices = Vec::with_capacity(bounded_capacity(count, remaining, 1));
     let mut last: i64 = -1;
     for _ in 0..count {
         let diff = read_varint(&mut cursor)? as i64;
@@ -1513,9 +1551,15 @@ pub fn serialize_blocktxn(bt: &crate::network::BlockTxnMessage) -> Result<Vec<u8
     match (&bt.witnesses, bt.transactions.len()) {
         (Some(witnesses), len) if witnesses.len() == len => {
             for (tx, wit) in bt.transactions.iter().zip(witnesses.iter()) {
-                buf.extend_from_slice(&crate::serialization::serialize_transaction_with_witness(
-                    tx, wit,
-                )?);
+                let has_witness =
+                    wit.len() == tx.inputs.len() && wit.iter().any(|stack| !stack.is_empty());
+                if has_witness {
+                    buf.extend_from_slice(
+                        &crate::serialization::serialize_transaction_with_witness(tx, wit)?,
+                    );
+                } else {
+                    buf.extend_from_slice(&crate::serialization::serialize_transaction(tx));
+                }
             }
         }
         _ => {
@@ -1537,7 +1581,7 @@ pub fn deserialize_blocktxn(data: &[u8]) -> Result<crate::network::BlockTxnMessa
     let mut block_hash = [0u8; 32];
     block_hash.copy_from_slice(&data[0..32]);
     let mut cursor = std::io::Cursor::new(&data[32..]);
-    let count = read_varint(&mut cursor)? as usize;
+    let count = wire_count(read_varint(&mut cursor)?, "BlockTxn")?;
     // Same ceiling as compact-block short ids and getblocktxn indexes.
     if count > 50_000 {
         return Err(ProtocolError::Consensus(ConsensusError::Serialization(
@@ -1710,6 +1754,130 @@ mod blocktxn_count {
             text.contains("truncated") || text.contains("Truncated") || text.contains("short"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn short_inv_claiming_fifty_thousand_items_fails_without_a_full_reservation() {
+        let mut payload = vec![0xfd];
+        payload.extend_from_slice(&50_000u16.to_le_bytes());
+        let err = super::deserialize_inv(&payload).unwrap_err();
+        let text = format!("{err:?}");
+        assert!(
+            text.contains("IO error") || text.contains("failed") || text.contains("Inv"),
+            "{text}"
+        );
+    }
+
+    fn sample_tx() -> crate::Transaction {
+        crate::Transaction {
+            version: 1,
+            inputs: vec![blvm_consensus::types::TransactionInput {
+                prevout: blvm_consensus::types::OutPoint {
+                    hash: [1u8; 32],
+                    index: 0,
+                },
+                script_sig: vec![0x51],
+                sequence: 0xffff_ffff,
+            }]
+            .into(),
+            outputs: vec![blvm_consensus::types::TransactionOutput {
+                value: 1_000,
+                script_pubkey: vec![0x51],
+            }]
+            .into(),
+            lock_time: 0,
+        }
+    }
+
+    #[test]
+    fn shared_tx_decoder_still_ignores_trailing_bytes() {
+        let mut bytes = super::serialize_tx(&sample_tx()).unwrap();
+        bytes.push(0x00);
+        let (tx, _) = super::deserialize_tx_with_witness(&bytes).unwrap();
+        assert_eq!(tx.outputs[0].value, 1_000);
+    }
+
+    #[test]
+    fn cmpctblock_rejects_non_increasing_prefilled_indices() {
+        let tx = sample_tx();
+        let msg = crate::network::CmpctBlockMessage {
+            header: blvm_consensus::types::BlockHeader {
+                version: 1,
+                prev_block_hash: [0u8; 32],
+                merkle_root: [0u8; 32],
+                timestamp: 1,
+                bits: 0x1d00ffff,
+                nonce: 0,
+            },
+            nonce: 1,
+            short_ids: Vec::new(),
+            prefilled_txs: vec![
+                crate::network::PrefilledTransaction {
+                    index: 1,
+                    tx: tx.clone(),
+                    witness: None,
+                },
+                crate::network::PrefilledTransaction {
+                    index: 1,
+                    tx,
+                    witness: None,
+                },
+            ],
+        };
+        let err = super::serialize_cmpctblock(&msg).unwrap_err();
+        assert!(err.to_string().contains("strictly increasing"), "{err}");
+    }
+
+    #[test]
+    fn blocktxn_omits_witness_encoding_for_empty_stacks() {
+        let tx = sample_tx();
+        let legacy = crate::network::BlockTxnMessage {
+            block_hash: [2u8; 32],
+            transactions: vec![tx.clone()],
+            witnesses: None,
+        };
+        let empty_stacks = crate::network::BlockTxnMessage {
+            block_hash: [2u8; 32],
+            transactions: vec![tx.clone()],
+            witnesses: Some(vec![vec![Vec::new()]]),
+        };
+        assert_eq!(
+            super::serialize_blocktxn(&legacy).unwrap(),
+            super::serialize_blocktxn(&empty_stacks).unwrap()
+        );
+
+        let witnessed = crate::network::BlockTxnMessage {
+            block_hash: [2u8; 32],
+            transactions: vec![tx],
+            witnesses: Some(vec![vec![vec![vec![0x01u8, 0x02]]]]),
+        };
+        let bytes = super::serialize_blocktxn(&witnessed).unwrap();
+        assert!(bytes.len() > super::serialize_blocktxn(&legacy).unwrap().len());
+        let decoded = super::deserialize_blocktxn(&bytes).unwrap();
+        assert_eq!(decoded.witnesses.unwrap()[0][0][0], vec![0x01u8, 0x02]);
+    }
+
+    #[test]
+    fn block_witness_serialization_pads_a_short_witness_slice() {
+        let tx = sample_tx();
+        let block = crate::Block {
+            header: blvm_consensus::types::BlockHeader {
+                version: 1,
+                prev_block_hash: [0u8; 32],
+                merkle_root: [0u8; 32],
+                timestamp: 1,
+                bits: 0x1d00ffff,
+                nonce: 0,
+            },
+            transactions: vec![tx.clone(), tx].into(),
+        };
+        let witnesses = vec![vec![vec![vec![0xaau8]]]];
+        let bytes = super::serialize_block_witnesses(&block, &witnesses).unwrap();
+        let (decoded, stacks) = super::deserialize_block_with_witnesses_pair(&bytes).unwrap();
+        assert_eq!(decoded.transactions.len(), 2);
+        assert_eq!(stacks.len(), 2);
+        assert_eq!(stacks[0][0][0], vec![0xaau8]);
+        assert!(stacks[1].iter().all(|stack| stack.is_empty()) || stacks[1].is_empty());
     }
 }
 

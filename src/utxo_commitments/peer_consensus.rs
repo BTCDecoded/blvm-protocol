@@ -223,6 +223,11 @@ impl PeerConsensus {
         self
     }
 
+    /// Network used for header checks and snapshot pins.
+    pub fn network(&self) -> Network {
+        self.network
+    }
+
     /// Discover diverse peers
     ///
     /// Filters peers to ensure diversity across:
@@ -244,9 +249,13 @@ impl PeerConsensus {
         let mut seen_asn: HashMap<u32, usize> = HashMap::new();
         let mut seen_subnets: HashSet<u32> = HashSet::new();
         let mut seen_slash24: HashSet<u32> = HashSet::new();
+        let mut seen_addresses: HashSet<IpAddr> = HashSet::new();
         let _seen_countries: HashSet<String> = HashSet::new();
 
         for peer in peers {
+            if !seen_addresses.insert(peer.address) {
+                continue;
+            }
             // Check ASN limit. Peers with no ASN do not consume a bucket.
             if let Some(asn) = peer.asn
                 && seen_asn.get(&asn).copied().unwrap_or(0) >= self.config.max_peers_per_asn
@@ -415,10 +424,32 @@ impl PeerConsensus {
             )));
         }
 
+        // One vote per address. A repeated reply must not raise agreement.
+        // A later reply from the same address that disagrees is rejected.
+        let mut seen_addresses = HashMap::new();
+        let mut unique_commitments = Vec::with_capacity(peer_commitments.len());
+        for peer_commitment in peer_commitments {
+            match seen_addresses.get(&peer_commitment.peer_info.address) {
+                Some(previous) if previous != &peer_commitment.commitment => {
+                    return Err(UtxoCommitmentError::VerificationFailed(
+                        "peer address sent conflicting UTXO commitments".to_string(),
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    seen_addresses.insert(
+                        peer_commitment.peer_info.address,
+                        peer_commitment.commitment.clone(),
+                    );
+                    unique_commitments.push(peer_commitment);
+                }
+            }
+        }
+
         // Group by the whole commitment, including block_hash.
         let mut commitment_groups: HashMap<UtxoCommitment, Vec<PeerCommitment>> = HashMap::new();
 
-        for peer_commitment in peer_commitments {
+        for peer_commitment in unique_commitments {
             let key = peer_commitment.commitment.clone();
             commitment_groups
                 .entry(key)
@@ -547,7 +578,13 @@ impl PeerConsensus {
         verify_supply(&consensus.commitment)?;
 
         // 3. Verify commitment block hash matches header chain
-        if consensus.commitment.block_height as usize >= header_chain.len() {
+        let height_index = usize::try_from(consensus.commitment.block_height).map_err(|_| {
+            UtxoCommitmentError::VerificationFailed(format!(
+                "Commitment height {} does not fit in usize",
+                consensus.commitment.block_height
+            ))
+        })?;
+        if height_index >= header_chain.len() {
             return Err(UtxoCommitmentError::VerificationFailed(format!(
                 "Commitment height {} exceeds header chain length {}",
                 consensus.commitment.block_height,
@@ -555,7 +592,7 @@ impl PeerConsensus {
             )));
         }
 
-        let expected_header = &header_chain[consensus.commitment.block_height as usize];
+        let expected_header = &header_chain[height_index];
         let expected_hash = compute_block_hash(expected_header);
 
         if consensus.commitment.block_hash != expected_hash {

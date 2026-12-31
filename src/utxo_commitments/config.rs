@@ -195,7 +195,10 @@ impl UtxoCommitmentsConfig {
         if self.consensus.target_peers < self.consensus.min_peers {
             return Err("target_peers must be >= min_peers".to_string());
         }
-        if self.consensus.consensus_threshold < 0.0 || self.consensus.consensus_threshold > 1.0 {
+        if !self.consensus.consensus_threshold.is_finite()
+            || self.consensus.consensus_threshold <= 0.0
+            || self.consensus.consensus_threshold > 1.0
+        {
             return Err("consensus_threshold must be between 0.0 and 1.0".to_string());
         }
         if self.consensus.max_peers_per_asn == 0 {
@@ -211,5 +214,21 @@ impl UtxoCommitmentsConfig {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nan_and_zero_thresholds_fail_validation() {
+        let mut cfg = UtxoCommitmentsConfig::default();
+        cfg.consensus.consensus_threshold = f64::NAN;
+        assert!(cfg.validate().is_err());
+        cfg.consensus.consensus_threshold = 0.0;
+        assert!(cfg.validate().is_err());
+        cfg.consensus.consensus_threshold = 0.8;
+        assert!(cfg.validate().is_ok());
     }
 }

@@ -303,11 +303,17 @@ impl UtxoMerkleTree {
         let (leaves_bitmap, merkle_path) = proof.take();
         // Custom format: length-prefixed H256 arrays. H256::as_slice() gives 32 bytes each.
         let mut buf = Vec::new();
-        buf.extend_from_slice(&(leaves_bitmap.len() as u32).to_le_bytes());
+        let leaves_len = u32::try_from(leaves_bitmap.len()).map_err(|_| {
+            UtxoCommitmentError::MerkleTreeError("proof leaf count exceeds u32".to_string())
+        })?;
+        buf.extend_from_slice(&leaves_len.to_le_bytes());
         for h in &leaves_bitmap {
             buf.extend_from_slice(h.as_slice());
         }
-        buf.extend_from_slice(&(merkle_path.len() as u32).to_le_bytes());
+        let path_len = u32::try_from(merkle_path.len()).map_err(|_| {
+            UtxoCommitmentError::MerkleTreeError("proof path count exceeds u32".to_string())
+        })?;
+        buf.extend_from_slice(&path_len.to_le_bytes());
         for mv in &merkle_path {
             match mv {
                 sparse_merkle_tree::merge::MergeValue::Value(v) => {
@@ -340,7 +346,12 @@ impl UtxoMerkleTree {
             ));
         }
         let mut pos = 0;
-        let leaves_len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let leaves_len = usize::try_from(u32::from_le_bytes(
+            bytes[pos..pos + 4].try_into().unwrap(),
+        ))
+        .map_err(|_| {
+            UtxoCommitmentError::MerkleTreeError("proof leaf count out of range".to_string())
+        })?;
         pos += 4;
         // `leaves_len` digest-sized leaves, then 4 bytes for `path_len` (untrusted / malicious wire).
         let min_after_header = match leaves_len.checked_mul(32).and_then(|b| b.checked_add(4)) {
@@ -364,14 +375,17 @@ impl UtxoMerkleTree {
                 "proof truncated at leaves_bitmap".to_string(),
             ));
         }
-        let mut leaves_bitmap = Vec::with_capacity(leaves_len);
+        let mut leaves_bitmap = Vec::with_capacity(leaves_len.min(bytes.len() / 32));
         for _ in 0..leaves_len {
             let mut arr = [0u8; 32];
             arr.copy_from_slice(&bytes[pos..pos + 32]);
             leaves_bitmap.push(H256::from(arr));
             pos += 32;
         }
-        let path_len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let path_len = usize::try_from(u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()))
+            .map_err(|_| {
+                UtxoCommitmentError::MerkleTreeError("proof path count out of range".to_string())
+            })?;
         pos += 4;
         // Each path entry is at least 33 bytes (tag + 32-byte H256 for Value).
         let max_path = (bytes.len().saturating_sub(pos)) / 33;
@@ -662,19 +676,23 @@ impl UtxoMerkleTree {
         offset += 1;
 
         let mut cursor = std::io::Cursor::new(&data[offset..]);
-        let script_len = crate::varint::read_varint(&mut cursor)
-            .map_err(|e| UtxoCommitmentError::InvalidUtxo(format!("script length: {e}")))?
-            as usize;
+        let script_len = usize::try_from(
+            crate::varint::read_varint(&mut cursor)
+                .map_err(|e| UtxoCommitmentError::InvalidUtxo(format!("script length: {e}")))?,
+        )
+        .map_err(|_| UtxoCommitmentError::InvalidUtxo("script length out of range".to_string()))?;
         offset += cursor.position() as usize;
+        let end = offset.checked_add(script_len).ok_or_else(|| {
+            UtxoCommitmentError::InvalidUtxo("script length overflows".to_string())
+        })?;
 
-        if data.len() < offset + script_len {
+        if data.len() < end {
             return Err(UtxoCommitmentError::InvalidUtxo(
                 "Script length mismatch".to_string(),
             ));
         }
 
-        let script_pubkey =
-            crate::types::SharedByteString::from(&data[offset..offset + script_len]);
+        let script_pubkey = crate::types::SharedByteString::from(&data[offset..end]);
 
         Ok(UTXO {
             value,
@@ -759,6 +777,24 @@ mod deserialize_proof_from_wire_tests {
 
 // ============================================================================
 // FORMAL VERIFICATION
+#[cfg(all(test, feature = "utxo-commitments"))]
+mod utxo_deserialize_tests {
+    use super::*;
+
+    #[test]
+    fn truncated_script_length_is_rejected() {
+        let tree = UtxoMerkleTree::new().unwrap();
+        let mut data = Vec::new();
+        data.extend_from_slice(&1000i64.to_be_bytes());
+        data.extend_from_slice(&0u64.to_be_bytes());
+        data.push(0);
+        data.push(4);
+        data.extend_from_slice(&[0x51, 0x52]);
+        let err = tree.deserialize_utxo(&data).unwrap_err();
+        assert!(err.to_string().contains("Script length mismatch"), "{err}");
+    }
+}
+
 // ============================================================================
 
 /// Mathematical Specification for UTXO Merkle Tree:

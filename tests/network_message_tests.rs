@@ -992,14 +992,15 @@ fn test_process_mempool_message() {
     )
     .unwrap();
 
-    // Should send mempool transactions
+    // Mempool replies with inventory, not full transactions.
     match response {
-        NetworkResponse::SendMessages(msgs) => {
-            assert_eq!(msgs.len(), 2);
-            for msg in msgs {
-                assert!(matches!(msg, NetworkMessage::Tx(_, _)));
+        NetworkResponse::SendMessage(message) => match *message {
+            NetworkMessage::Inv(inv) => {
+                assert_eq!(inv.inventory.len(), 2);
+                assert!(inv.inventory.iter().all(|item| item.inv_type == 1));
             }
-        }
-        _ => panic!("Expected SendMessages with Tx"),
+            other => panic!("Expected Inv of mempool txids, got {other:?}"),
+        },
+        other => panic!("Expected Inv of mempool txids, got {other:?}"),
     }
 }

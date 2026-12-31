@@ -286,10 +286,10 @@ fn test_cmpctblock_message_processing() {
     .unwrap();
 
     match response {
-        NetworkResponse::SendMessage(message) => {
-            assert!(matches!(message.as_ref(), NetworkMessage::Block(..)));
+        NetworkResponse::Reject(reason) => {
+            assert!(reason.contains("transaction count 0"), "{reason}");
         }
-        other => panic!("Expected the reconstructed block, got {other:?}"),
+        other => panic!("Expected a reject for an empty compact block, got {other:?}"),
     }
 }
 
@@ -631,7 +631,7 @@ fn test_cmpctblock_empty_short_ids() {
             nonce: 0,
         },
         nonce: 0,
-        short_ids: vec![], // Empty short IDs (all transactions prefilled)
+        short_ids: vec![],
         prefilled_txs: vec![],
     };
 
@@ -646,10 +646,10 @@ fn test_cmpctblock_empty_short_ids() {
     .unwrap();
 
     match response {
-        NetworkResponse::SendMessage(message) => {
-            assert!(matches!(message.as_ref(), NetworkMessage::Block(..)));
+        NetworkResponse::Reject(reason) => {
+            assert!(reason.contains("transaction count 0"), "{reason}");
         }
-        other => panic!("Expected the reconstructed block, got {other:?}"),
+        other => panic!("Expected a reject for an empty compact block, got {other:?}"),
     }
 }
 

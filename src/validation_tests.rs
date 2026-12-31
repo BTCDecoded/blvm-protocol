@@ -356,6 +356,16 @@ fn test_script_size_validation() {
     // This should pass validation
     let result = engine.validate_transaction_with_protocol(&tx, &context);
     assert!(result.is_ok());
+
+    let mut oversized_output = tx.clone();
+    oversized_output.outputs[0].script_pubkey = vec![0u8; 10_001];
+    let err = engine
+        .validate_transaction_with_protocol(&oversized_output, &context)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("Script size exceeds maximum"),
+        "{err}"
+    );
 }
 
 #[test]
