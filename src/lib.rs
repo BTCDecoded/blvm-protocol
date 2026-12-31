@@ -21,9 +21,10 @@ use serde::{Deserialize, Serialize};
 pub use blvm_consensus::ConsensusProof;
 pub use blvm_consensus::config::NetworkMessageLimits;
 pub use blvm_consensus::error::{ConsensusError, Result as ConsensusResult};
+pub use blvm_consensus::reorganization::BlockUndoLog;
 pub use blvm_consensus::types::{
-    Block, BlockHeader, ByteString, Hash, Integer, Natural, OutPoint, Transaction,
-    TransactionInput, TransactionOutput, UTXO, UtxoSet, ValidationResult, Witness,
+    Bip54BoundaryTimestamps, Block, BlockHeader, ByteString, Hash, Integer, Natural, OutPoint,
+    Transaction, TransactionInput, TransactionOutput, UTXO, UtxoSet, ValidationResult, Witness,
 };
 
 #[cfg(all(feature = "production", feature = "benchmarking"))]
@@ -749,6 +750,66 @@ impl BitcoinProtocolEngine {
             &consensus_ctx,
         )?;
         Ok((result, new_utxo_set))
+    }
+
+    /// Strict connect that returns the undo log.
+    ///
+    /// Unlike [`Self::validate_and_connect_block_strict`], this helper does not
+    /// invent time. `context.network_time == 0` is an error. Above height 0,
+    /// `context.median_time_past == 0` is an error. `bip54_boundary` is passed
+    /// through to [`block::BlockValidationContext::strict`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn validate_and_connect_block_strict_with_undo(
+        &self,
+        block: &Block,
+        witnesses: &[Vec<segwit::Witness>],
+        utxos: &UtxoSet,
+        height: u64,
+        context: &validation::ProtocolValidationContext,
+        difficulty_ancestor: block::DifficultyAncestor,
+        sequence_prev_mtp: block::SequencePrevMtp,
+        bip54_boundary: Option<Bip54BoundaryTimestamps>,
+        bip54_activation_override: Option<u64>,
+    ) -> Result<(ValidationResult, UtxoSet, BlockUndoLog)> {
+        if context.network_time == 0 {
+            return Err(ProtocolError::Validation(
+                "network_time must be nonzero".into(),
+            ));
+        }
+        if height > 0 && context.median_time_past == 0 {
+            return Err(ProtocolError::Validation(
+                "median_time_past must be nonzero above height 0".into(),
+            ));
+        }
+
+        let consensus_ctx =
+            self.strict_connect_block_validation_context(block::StrictConnectInputs {
+                height,
+                network: self.protocol_version.consensus_network(),
+                network_time: context.network_time,
+                median_time_past: context.median_time_past,
+                difficulty_ancestor,
+                sequence_prev_mtp,
+                bip34_hash_matches: false,
+                signet_challenge: None,
+                bip54_activation_override,
+                bip54_boundary,
+            })?;
+
+        let protocol_result = self
+            .validate_block_with_protocol_and_witnesses(block, witnesses, utxos, height, context)?;
+        if !matches!(protocol_result, ValidationResult::Valid) {
+            return Ok((protocol_result, utxos.clone(), BlockUndoLog::new()));
+        }
+
+        let (result, new_utxo_set, undo_log) = blvm_consensus::block::connect_block(
+            block,
+            witnesses,
+            utxos.clone(),
+            height,
+            &consensus_ctx,
+        )?;
+        Ok((result, new_utxo_set, undo_log))
     }
 
     /// Check if this protocol supports a specific feature
