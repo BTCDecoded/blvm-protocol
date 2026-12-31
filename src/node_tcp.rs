@@ -386,6 +386,10 @@ pub struct PaymentProofMessage {
     pub covenant_proof: crate::payment::CovenantProof,
     /// Optional full transaction template (for verification)
     pub transaction_template: Option<crate::payment::TransactionTemplate>,
+    /// Funding transaction id of the bare CTV output.
+    pub funding_txid: Hash,
+    /// Funding output index of the bare CTV output.
+    pub funding_vout: u32,
 }
 
 /// settlementnotification message - Settlement status update
