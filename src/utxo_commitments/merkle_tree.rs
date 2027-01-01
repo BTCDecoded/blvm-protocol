@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 #[cfg(feature = "utxo-commitments")]
 use sparse_merkle_tree::default_store::DefaultStore;
 #[cfg(feature = "utxo-commitments")]
-use sparse_merkle_tree::traits::{Hasher, Value};
+use sparse_merkle_tree::traits::{Hasher, StoreReadOps, StoreWriteOps, Value};
 #[cfg(feature = "utxo-commitments")]
 use sparse_merkle_tree::{H256, SparseMerkleTree};
 #[cfg(feature = "utxo-commitments")]
@@ -80,8 +80,8 @@ impl Value for UtxoValue {
 /// Provides incremental updates for UTXO set with Merkle tree commitments.
 /// Wraps sparse-merkle-tree to provide UTXO-specific operations.
 #[cfg(feature = "utxo-commitments")]
-pub struct UtxoMerkleTree {
-    tree: SparseMerkleTree<UtxoHasher, UtxoValue, DefaultStore<UtxoValue>>,
+pub struct UtxoMerkleTree<S = DefaultStore<UtxoValue>> {
+    tree: SparseMerkleTree<UtxoHasher, UtxoValue, S>,
     #[allow(dead_code)] // Reserved for future use: Map OutPoint to leaf position
     utxo_index: HashMap<OutPoint, usize>,
     total_supply: u64,
@@ -89,10 +89,55 @@ pub struct UtxoMerkleTree {
 }
 
 #[cfg(feature = "utxo-commitments")]
-impl UtxoMerkleTree {
+impl UtxoMerkleTree<DefaultStore<UtxoValue>> {
     /// Create a new empty UTXO Merkle tree
     pub fn new() -> UtxoCommitmentResult<Self> {
-        let store = DefaultStore::default();
+        Self::from_store(DefaultStore::default(), 0, 0)
+    }
+
+    /// Rebuild tree from UtxoSet
+    pub fn from_utxo_set(utxo_set: &crate::types::UtxoSet) -> UtxoCommitmentResult<Self> {
+        let mut tree = Self::new()?;
+        for (outpoint, utxo) in utxo_set {
+            tree.insert(*outpoint, utxo.as_ref().clone())?;
+        }
+        Ok(tree)
+    }
+
+    /// Serialize a Merkle proof to bytes for wire transmission.
+    pub fn serialize_proof_for_wire(
+        proof: sparse_merkle_tree::MerkleProof,
+    ) -> UtxoCommitmentResult<Vec<u8>> {
+        UtxoMerkleTree::<DefaultStore<UtxoValue>>::serialize_proof_for_wire_inner(proof)
+    }
+
+    /// Deserialize a Merkle proof from bytes (inverse of serialize_proof_for_wire).
+    pub fn deserialize_proof_from_wire(
+        bytes: &[u8],
+    ) -> UtxoCommitmentResult<sparse_merkle_tree::MerkleProof> {
+        UtxoMerkleTree::<DefaultStore<UtxoValue>>::deserialize_proof_from_wire_inner(bytes)
+    }
+
+    /// Verify a UTXO Merkle proof against a commitment.
+    pub fn verify_utxo_proof(
+        commitment: &UtxoCommitment,
+        outpoint: &OutPoint,
+        utxo: &UTXO,
+        proof: sparse_merkle_tree::MerkleProof,
+    ) -> UtxoCommitmentResult<bool> {
+        UtxoMerkleTree::<DefaultStore<UtxoValue>>::verify_utxo_proof_inner(
+            commitment, outpoint, utxo, proof,
+        )
+    }
+}
+
+#[cfg(feature = "utxo-commitments")]
+impl<S> UtxoMerkleTree<S>
+where
+    S: StoreReadOps<UtxoValue> + StoreWriteOps<UtxoValue>,
+{
+    /// Restore a tree from an existing store. `new_with_store` recomputes the root.
+    pub fn from_store(store: S, total_supply: u64, utxo_count: u64) -> UtxoCommitmentResult<Self> {
         let tree = SparseMerkleTree::new_with_store(store).map_err(|e| {
             UtxoCommitmentError::MerkleTreeError(format!("Failed to create tree: {e:?}"))
         })?;
@@ -100,11 +145,17 @@ impl UtxoMerkleTree {
         Ok(Self {
             tree,
             utxo_index: HashMap::new(),
-            total_supply: 0,
-            utxo_count: 0,
+            total_supply,
+            utxo_count,
         })
     }
+}
 
+#[cfg(feature = "utxo-commitments")]
+impl<S> UtxoMerkleTree<S>
+where
+    S: StoreReadOps<UtxoValue> + StoreWriteOps<UtxoValue>,
+{
     /// Get the Merkle root of the UTXO set
     pub fn root(&self) -> Hash {
         let root_h256 = self.tree.root();
@@ -297,7 +348,7 @@ impl UtxoMerkleTree {
     ///
     /// Call this from network handlers (e.g. blvm-node) to avoid serde trait
     /// resolution issues when multiple serde versions exist in the dependency tree.
-    pub fn serialize_proof_for_wire(
+    fn serialize_proof_for_wire_inner(
         proof: sparse_merkle_tree::MerkleProof,
     ) -> UtxoCommitmentResult<Vec<u8>> {
         let (leaves_bitmap, merkle_path) = proof.take();
@@ -336,7 +387,7 @@ impl UtxoMerkleTree {
     }
 
     /// Deserialize a Merkle proof from bytes (inverse of serialize_proof_for_wire).
-    pub fn deserialize_proof_from_wire(
+    fn deserialize_proof_from_wire_inner(
         bytes: &[u8],
     ) -> UtxoCommitmentResult<sparse_merkle_tree::MerkleProof> {
         use sparse_merkle_tree::merge::MergeValue;
@@ -455,18 +506,6 @@ impl UtxoMerkleTree {
         crate::utxo_commitments::verification::verify_exact_supply(commitment, self.total_supply)
     }
 
-    /// Rebuild tree from UtxoSet
-    ///
-    /// Used after connect_block() to update the Merkle tree
-    /// with the validated UTXO set. This rebuilds the entire tree.
-    pub fn from_utxo_set(utxo_set: &crate::types::UtxoSet) -> UtxoCommitmentResult<Self> {
-        let mut tree = Self::new()?;
-        for (outpoint, utxo) in utxo_set {
-            tree.insert(*outpoint, utxo.as_ref().clone())?;
-        }
-        Ok(tree)
-    }
-
     /// Insert coins one chunk at a time. Each chunk is dropped after it is inserted,
     /// so the buffer stays bounded by the chunk the caller built. The tree itself
     /// holds the set.
@@ -575,7 +614,7 @@ impl UtxoMerkleTree {
     ///
     /// # Returns
     /// `Ok(true)` if proof is valid, `Ok(false)` or `Err` if invalid
-    pub fn verify_utxo_proof(
+    fn verify_utxo_proof_inner(
         commitment: &UtxoCommitment,
         outpoint: &OutPoint,
         utxo: &UTXO,
@@ -704,7 +743,7 @@ impl UtxoMerkleTree {
 }
 
 #[cfg(feature = "utxo-commitments")]
-impl Default for UtxoMerkleTree {
+impl Default for UtxoMerkleTree<DefaultStore<UtxoValue>> {
     /// Prefer [`UtxoMerkleTree::new`] in code that can handle allocation failure.
     ///
     /// `Default` panics if the underlying sparse Merkle tree cannot be constructed (e.g. severe
