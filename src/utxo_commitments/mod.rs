@@ -81,10 +81,20 @@ pub use data_structures::*;
 #[cfg(feature = "utxo-commitments")]
 pub use initial_sync::{InitialSync, update_commitments_after_block};
 #[cfg(feature = "utxo-commitments")]
-pub use merkle_tree::UtxoMerkleTree;
+pub use merkle_tree::{UtxoHasher, UtxoMerkleTree, UtxoValue};
 #[cfg(feature = "utxo-commitments")]
 pub use network_integration::*;
 #[cfg(feature = "utxo-commitments")]
 pub use peer_consensus::*;
+#[cfg(feature = "utxo-commitments")]
+pub use sparse_merkle_tree::H256;
+#[cfg(feature = "utxo-commitments")]
+pub use sparse_merkle_tree::error::Error as SmtError;
+#[cfg(feature = "utxo-commitments")]
+pub use sparse_merkle_tree::merge::MergeValue;
+#[cfg(feature = "utxo-commitments")]
+pub use sparse_merkle_tree::traits::{StoreReadOps, StoreWriteOps};
+#[cfg(feature = "utxo-commitments")]
+pub use sparse_merkle_tree::{BranchKey, BranchNode};
 #[cfg(feature = "utxo-commitments")]
 pub use verification::*;
